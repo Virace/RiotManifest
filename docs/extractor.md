@@ -1,38 +1,23 @@
 # WADExtractor 参考
 
-## 作用范围
+本文件说明 `WADExtractor` 的适用场景、缓存与预取机制，完整参数与返回类型见 [API.md](./API.md#3-wad-按需提取)。
 
-本文件说明 `WADExtractor` 的职责、适用场景、缓存与预取行为。
-
-定义位置：
-- [src/riotmanifest/extractor/wad_extractor.py](../src/riotmanifest/extractor/wad_extractor.py)
+源码位置：[src/riotmanifest/extractor/wad_extractor.py](../src/riotmanifest/extractor/wad_extractor.py)
 
 ## 适用场景
 
-`WADExtractor` 适合：
+`WADExtractor` 适合直接从远程 WAD 中按需提取少量小文件（如 BIN、JSON、配置），避免为了几个文件下载整个 WAD 包。
 
-- 从 WAD 中提取少量小文件
-- 批量读取多个 BIN / JSON / 配置类小文件
-- 避免为了几个小文件而下载完整 WAD
+如果单个 WAD 需要提取大量文件、需要完整 WAD 落盘，或后续要反复离线解包，先用 `PatcherManifest` 下载完整 WAD 再本地处理通常更快。
 
-不适合：
+## 工作流程
 
-- 单个 WAD 需要提取很多目标文件
-- 你明确需要完整 WAD 落盘
-- 你后续需要反复离线处理整包内容
+`WADExtractor` 不依赖本地 WAD 文件，支持上下文管理器（`with WADExtractor(manifest) as extractor:`）：
 
-这类场景下，通常更适合先下载完整 WAD 再本地解包。
-
-## 核心思路
-
-`WADExtractor` 不直接依赖本地 WAD 文件。  
-它会：
-
-1. 基于 manifest 找到目标 `wad.client`
-2. 读取 WAD 头
-3. 定位目标内部文件所在 section
-4. 只下载必要的 chunk
-5. 拼接、切片、返回目标数据
+1. 在 `PatcherManifest` 中定位目标 `wad.client`
+2. 按 Range 读取并解析 WAD 头部
+3. 定位目标内部文件对应的 section
+4. 仅下载必要的 chunk 并解压切片，返回字节或直接写盘
 
 ## 构造参数
 
@@ -48,146 +33,40 @@ WADExtractor(
 )
 ```
 
-参数说明：
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `manifest` | 必填 | `PatcherManifest` 实例 |
+| `bundle_url` | `None` | 可选覆盖 bundle 基础 URL；不传则复用 `manifest` 的地址 |
+| `cache_max_bytes` | `128 MiB` | chunk 解压缓存最大字节数（`0` 禁用） |
+| `cache_max_entries` | `512` | chunk 解压缓存最大条目数（`0` 禁用） |
+| `retry_limit` | `5` | 单个 chunk 下载重试次数 |
+| `prefetch_chunk_concurrency` | `16` | 批量预取并发线程数 |
+| `recommended_max_targets_per_wad` | `120` | 单 WAD 建议提取目标数上限；超过时跳过并发预取（不阻止提取） |
 
-- `manifest`
-  - 必须是 `PatcherManifest`
-- `bundle_url`
-  - 若不传，则复用 manifest 的 bundle URL
-- `cache_max_bytes`
-  - chunk 解压缓存上限
-- `cache_max_entries`
-  - chunk 缓存最大条目数
-- `retry_limit`
-  - 单个 chunk 下载重试次数
-- `prefetch_chunk_concurrency`
-  - 预取时的 chunk 并发数
-- `recommended_max_targets_per_wad`
-  - 单个 WAD 建议提取目标数阈值
-  - 超过后会跳过预取，但不阻止提取主流程
-
-## 关键默认值
-
-- `DEFAULT_PREFETCH_CHUNK_CONCURRENCY = 16`
-- `DEFAULT_RECOMMENDED_MAX_TARGETS_PER_WAD = 120`
-
-## 公开方法
+## 常用方法
 
 ### `extract_files(wad_file_paths)`
 
-输入结构：
-
-```python
-{
-    "DATA/FINAL/Champions/Aatrox.wad.client": [
-        "data/characters/aatrox/skins/skin0.bin",
-        "data/characters/aatrox/skins/skin1.bin",
-    ]
-}
-```
-
-返回结构：
-
-```python
-{
-    "DATA/FINAL/Champions/Aatrox.wad.client": {
-        "data/characters/aatrox/skins/skin0.bin": b"...",
-        "data/characters/aatrox/skins/skin1.bin": b"...",
-    }
-}
-```
-
-如果某个目标未找到或提取失败，对应值会是 `None`。
-
-### `extract_files_to_disk(wad_file_paths, output_dir)`
-
-与 `extract_files()` 类似，但返回的是落盘路径而不是字节。
-
-适合：
-
-- 你需要后续交给外部工具处理
-- 你想保留中间产物
-
-### `get_wad_header(wad_file)`
-
-返回解析后的 WAD 头对象。  
-这通常用于更底层的调试和差异分析流程。
-
-### `clear_cache()` / `cache_stats()`
-
-- `clear_cache()`
-  - 清空 chunk 解压缓存
-- `cache_stats()`
-  - 返回当前缓存统计
-
-## 缓存行为
-
-缓存键基于：
-
-- `bundle_id`
-- `chunk_id`
-
-因此它天然支持跨文件、跨 WAD 的 chunk 复用。  
-这也是它在“多个小文件、多个 WAD、共享 chunk”场景中仍然有效的原因之一。
-
-## 预取行为
-
-### 单 WAD 预取
-
-当目标数不多时，提取器会预先分析目标 section 所需 chunk，并做并发预热。
-
-### 跨 WAD 全局预取
-
-当前实现还支持跨 WAD 的全局去重预取：
-
-1. 先解析所有目标 WAD
-2. 汇总目标 section
-3. 按 `(bundle_id, chunk_id)` 去重
-4. 并发预取
-
-这样可避免多个 WAD / 多个目标共用 chunk 时重复拉取。
-
-### 跳过预取的条件
-
-若某个 WAD 的目标数超过 `recommended_max_targets_per_wad`，会跳过预取。  
-原因不是功能不支持，而是：
-
-- 预取收益开始下降
-- 请求数量与调度成本上升
-- 此时整包下载往往更划算
-
-## 错误语义
-
-常见错误来源：
-
-- 目标 WAD 不存在
-- WAD 头读取失败
-- chunk 下载失败
-- chunk 解压失败
-- 目标内部路径不存在
-
-很多情况下，`extract_files()` 不会直接把所有错误向外抛出，而是把失败项映射成 `None`，以便批量处理继续进行。
-
-## 推荐调用路径
-
-### 读取少量 BIN
+批量提取多个 WAD 内的文件并返回内存字节：
 
 ```python
 from riotmanifest import PatcherManifest, WADExtractor
 
 manifest = PatcherManifest(manifest_url, path="")
-extractor = WADExtractor(manifest)
-
-payload = extractor.extract_files(
-    {
-        "DATA/FINAL/Champions/Ahri.wad.client": [
-            "data/characters/ahri/skins/skin0.bin",
-        ]
-    }
-)
+with WADExtractor(manifest) as extractor:
+    payload = extractor.extract_files(
+        {
+            "DATA/FINAL/Champions/Ahri.wad.client": [
+                "data/characters/ahri/skins/skin0.bin",
+            ]
+        }
+    )
+# 返回格式：{"DATA/FINAL/Champions/Ahri.wad.client": {"data/.../skin0.bin": b"..."}}
 ```
 
-### 直接写盘
+### `extract_files_to_disk(wad_file_paths, output_dir)`
+
+与 `extract_files()` 相同，但直接将结果写入 `<output_dir>/<wad文件名>/<内部路径>` 并返回文件路径字典：
 
 ```python
 outputs = extractor.extract_files_to_disk(
@@ -200,12 +79,22 @@ outputs = extractor.extract_files_to_disk(
 )
 ```
 
-## 与差异分析的关系
+### 其他方法
 
-`WADExtractor` 也是 `resolve_wad_diff_paths()` 默认的 BIN 数据来源。  
-如果你在做：
+- `get_wad_header(wad_file)`：读取并解析 WAD 头部对象（用于底层调试或差异分析）。
+- `clear_cache()` / `close()`：清空 chunk 解压缓存。
+- `cache_stats()`：返回当前缓存命中与容量统计。
 
-- WAD 内部差异
-- BIN 路径回填
+## 缓存与预取
 
-请继续看 [diff.md](./diff.md)。
+- **跨 WAD 缓存复用**：缓存键为 `(bundle_id, chunk_id)`，多个小文件或多个 WAD 共用同一 chunk 时不会重复下载。
+- **全局去重预取**：批量提取时会先汇总所有目标 WAD 需要的 section，按 `(bundle_id, chunk_id)` 全局去重后再并发预取。
+- **跳过预取阈值**：当单个 WAD 的目标数超过 `recommended_max_targets_per_wad`（默认 120）时，会跳过该 WAD 的并发预取并输出告警，避免请求过多导致调度开销过高。
+
+## 错误处理
+
+当目标 WAD 不存在、WAD 头解析失败、chunk 拉取/解压失败或目标内部路径不存在时，`extract_files()` 与 `extract_files_to_disk()` 不会中断整批任务，而是将失败条目映射为 `None`，并记录对应错误日志。
+
+## 延伸阅读
+
+`WADExtractor` 也是 `resolve_wad_diff_paths()` 默认的 BIN 数据来源，差异分析用法见 [diff.md](./diff.md)。

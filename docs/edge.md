@@ -1,16 +1,12 @@
 # 边缘 IP 优选（可选）
 
-`riotmanifest.edge` 是可选的稳定性兜底层：多解析源发现 riotcdn 候选 IP，
-真实探测打分后选出赢家池，把下载连接轮转分摊到 2-3 个优质边缘节点，并周期刷新。
+`riotmanifest.edge` 是可选的网络稳定性兜底层：通过多源 DNS 发现 riotcdn 候选 IP，经真实 Range 探测打分后维护优选 IP 池，将下载连接轮转分摊到 2~3 个优质边缘节点并周期刷新。完整签名见 [API.md](./API.md#6-边缘-ip-优选可选)。
 
-## 定位：稳定兜底，不是提速
+## 定位：稳定兜底，而非提速
 
-riotcdn 域名背后由多家 CDN 加权轮换（CNAME TTL 只有秒-分钟级），各节点的
-下载吞吐相当均匀。本层的价值是**避开劣质节点与 DNS 异常时段**，而不是提高
-峰值速度；仅在请求延迟主导的稀疏下载场景（如只取单个 WAD）有次要的提速效果
-（更低 RTT 边缘可压低每请求等待）。
+riotcdn 域名背后由多家 CDN 加权轮换（CNAME TTL 为秒至分钟级），正常情况下各节点吞吐接近。本层的主要作用是**避开劣质节点和 DNS 解析异常时段**，而不是提高峰值带宽；在请求延迟主导的稀疏下载场景（如只下载单个 WAD）可能附带一定提速效果。
 
-任何环节失败（依赖缺失除外）都会优雅回退系统 DNS——启用后行为不会劣于未启用。
+除缺少依赖外，任意发现或探测环节失败都会静默回退到系统 DNS，启用后的表现不会差于默认路径。
 
 ## 安装
 
@@ -18,8 +14,7 @@ riotcdn 域名背后由多家 CDN 加权轮换（CNAME TTL 只有秒-分钟级�
 pip install riotmanifest[edge]
 ```
 
-未安装 `dnspython` 时导入 `riotmanifest.edge` 不报错，进入 `EdgeSelector`
-上下文时报 `RuntimeError` 并提示安装命令。
+未安装 `dnspython` 时，导入 `riotmanifest.edge` 不会报错，仅在进入 `async with EdgeSelector(...)` 时抛出 `RuntimeError` 并提示安装命令。
 
 ## 用法
 
@@ -41,17 +36,16 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-也可以在构造 `PatcherManifest` 时直接传 `resolver=selector.resolver`。
+也可以在构造 `PatcherManifest` 时直接传入 `resolver=selector.resolver`。
 
-`for_manifest` 会自动：
-
+`EdgeSelector.for_manifest(manifest)` 会自动完成两件事：
 - 从 `bundle_urls`（或 `bundle_url`）提取受管域名；
-- 选一个"总大小 ≥1MB 的最小 bundle"作为探测目标（全部小于 1MB 时取最大者）。
+- 优先选取总大小 ≥ 1MB 中最小的 bundle 作为探测样本（若全部不足 1MB 则取最大者）。
 
-独立构造（不依赖 manifest 实例）：
+不依赖 `PatcherManifest` 时也可直接构造：
 
 ```python
-EdgeSelector(
+selector = EdgeSelector(
     hostnames=["lol.dyn.riotcdn.net", "lol.secure.dyn.riotcdn.net"],
     probe_url="https://lol.dyn.riotcdn.net/channels/public/bundles/<BUNDLE_ID>.bundle",
 )
@@ -59,29 +53,22 @@ EdgeSelector(
 
 ## 构造参数
 
-均为可改写的默认值：
-
-- `winners=3`：赢家池容量，按探测 TTFB 升序取前 N
-- `refresh_interval=60.0`：赢家池刷新间隔秒数（对齐官方 patcher 每分钟重查 DNS 的做法）
-- `probe_range_bytes=1024 * 1024`：单次探测的 Range 下载字节数
-- `dns_servers=("223.5.5.5", "119.29.29.29", "1.1.1.1")`：UDP 直查服务器
-- `doh_url="https://223.5.5.5/dns-query"`：DoH 端点（RFC 8484）
-- `probe_timeout=10.0`：单候选探测超时秒数
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `winners` | `3` | 优选 IP 池容量，按探测 TTFB 升序取前 N 个 |
+| `refresh_interval` | `60.0` | 优选 IP 池刷新间隔（秒） |
+| `probe_range_bytes` | `1024 * 1024` | 单次探测的 Range 下载字节数 |
+| `dns_servers` | `("223.5.5.5", "119.29.29.29", "1.1.1.1")` | UDP 直查 DNS 服务器列表 |
+| `doh_url` | `"https://223.5.5.5/dns-query"` | DoH 端点（RFC 8484） |
+| `probe_timeout` | `10.0` | 单个候选 IP 的探测超时（秒） |
 
 ## 工作机制
 
-1. **候选发现**（每域名三源并集，单源失败跳过）：系统 DNS、UDP 直查、
-   DoH 带 ECS（出口网段提示可挖出普通解析拿不到的区域边缘；出口 IP 探测
-   失败时自动降级为不带 ECS）。
-2. **探测打分**：对每个候选 IP 固定连接（SNI 与证书校验仍按原域名）做真实
-   Range 下载，按 TTFB 排序；探测不通过的 IP 不入池。
-3. **连接分摊**：resolver 对受管域名每次解析轮转赢家起点，新建连接均匀落在
-   各赢家 IP；非受管域名与池空场景委托系统 DNS。
-4. **刷新与回退**：上下文存续期间每 `refresh_interval` 重跑发现+探测并整体
-   替换赢家池；单轮失败保留旧池；退出上下文即停止刷新，无后台任务泄漏。
+1. **多源候选发现**：对每个受管域名合并系统 DNS、UDP 直查与带 ECS 的 DoH 结果（单源失败跳过；出口 IP 探测失败时自动降级为不带 ECS）。
+2. **真实探测打分**：向各候选 IP 固定发起真实 Range 下载（SNI 与证书校验仍按原域名），按 TTFB 排序；探测失败的 IP 不入池。
+3. **连接轮转分摊**：每次解析受管域名时轮转起始节点，使新建连接均匀落到优选池中的各个 IP；非受管域名或池为空时自动回退系统 DNS。
+4. **周期刷新与清理**：上下文存续期间每隔 `refresh_interval` 秒重新发现并探测，整池替换（单轮失败保留旧池）；退出 `async with` 即停止后台任务并释放资源。
 
-## 与下载器的配合
+## 与多域名镜像配合
 
-`PatcherManifest(resolver=...)` 注入后，下载批次的连接解析交由该 resolver，
-且自动禁用 aiohttp 内建 DNS 缓存（保证轮转生效）。重试跨域名切换
-（`bundle_urls`）与本层叠加使用：域名层换供应商、IP 层换边缘，互不冲突。
+注入 `PatcherManifest(resolver=...)` 后，下载批次的连接解析交由该 resolver，并自动禁用 aiohttp 内建 DNS 缓存以保证节点轮转生效。可与 `bundle_urls` 叠加使用：域名层切换 CDN 供应商，IP 层切换边缘节点，互不冲突。
