@@ -278,9 +278,13 @@ def _normalize_exe_version(exe_version: str) -> tuple[str, str]:
     parts = exe_version.split(".")
     if len(parts) != 4 or not all(part.isdigit() for part in parts):
         raise LcuVersionUnavailableError(f"无法解析 exe 版本号: {exe_version}")
-    if len(parts[3]) != 4:
-        raise LcuVersionUnavailableError(f"exe 版本号第四段不满足 4 位约束: {exe_version}")
-    return f"{parts[0]}.{parts[1]}.{parts[2]}{parts[3]}", f"{parts[0]}.{parts[1]}"
+
+    major, minor, build, revision = parts
+    if len(revision) > 4:
+        raise LcuVersionUnavailableError(f"exe 版本号第四段超过 4 位: {exe_version}")
+
+    patch_version = f"{major}.{minor}"
+    return f"{patch_version}.{build}{revision.zfill(4)}", patch_version
 
 def _build_lcu_version_info(exe_version: str) -> VersionInfo:
     """把 LCU exe 版本转换为标准版本模型."""
