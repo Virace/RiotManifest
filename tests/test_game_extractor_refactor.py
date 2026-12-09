@@ -774,9 +774,17 @@ def test_build_game_version_info_normalizes_metadata_version():
     assert version.patch_version == "16.5"
 
 
-def test_build_lcu_version_info_requires_four_segment_exe_version():
-    with pytest.raises(LcuVersionUnavailableError, match="第四段不满足 4 位约束"):
-        _build_lcu_version_info("16.5.751.33")
+def test_build_lcu_version_info_preserves_short_exe_revision():
+    version = _build_lcu_version_info("17.1.846.50")
+
+    assert version.exe_version == "17.1.846.50"
+    assert version.dotted_version == "17.1.846.50"
+    assert version.normalized_build == "17.1.8460050"
+
+
+def test_build_lcu_version_info_rejects_revision_longer_than_four_digits():
+    with pytest.raises(LcuVersionUnavailableError, match="第四段超过 4 位"):
+        _build_lcu_version_info("17.1.846.00050")
 
 
 def test_resolved_version_supports_multiple_display_modes():
