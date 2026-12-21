@@ -2,7 +2,7 @@
 
 从项目根目录执行。Python 包使用 Maturin 和 PyO3，开发环境需要 CPython 3.10+、uv、Rust stable 和平台 C/C++ 构建工具。使用 Web 时另需 Node.js 24、npm 和 `wasm32-unknown-unknown`。运行网络样本前先看数据量与输出路径。
 
-与 league-tools 联合开发时，每次开始或恢复工作先按[开发入口](../AGENTS.md#开发入口)核对两个工作树和共同约定。检查[文件区间源](reader.md)的变化时，从 `Manifest.open()` 接到 `WAD.from_source()`，核实实际加载的两份原生扩展。下方的 `--all-extras` 仅启用 `edge`。两个开发版的[组合验证](#双库离线验证)单独运行。
+与 league-tools 联合开发时，每次开始或恢复工作先按[开发入口](../AGENTS.md#开发入口)核对两个工作树和共同约定。检查[文件区间源](reader.md)的变化时，从 `Manifest.open()` 接到 `WAD.from_source()`，核实实际加载的两份原生扩展。下方的 `--all-extras` 仅启用 `edge`。两个独立包的[组合验证](#双库离线验证)单独运行。
 
 ## 日常离线检查
 
@@ -53,10 +53,11 @@ uv run --isolated --no-project --python 3.12 --with "${wheel}[edge]" python -I .
 
 ## 双库离线验证
 
-仅联调时需要两份开发包。先各自在本仓构建对应平台的 wheel，下面接续上面的 PowerShell 变量。显式设置测试辅助模块和脚本路径，不把任一仓库的 `src` 放到搜索路径上。
+仅联调时需要两份安装包。先各自在本仓构建对应平台的 wheel，下面接续上面的 PowerShell 变量。显式设置测试辅助模块和脚本路径，不把任一仓库的 `src` 放到搜索路径上。
 
 ```powershell
-$lt = (Get-Item -LiteralPath "../league-tools/dist/league_tools-3.0.0.dev0-cp310-abi3-win_amd64.whl").FullName
+$ltVersion = uv version --directory ../league-tools --short
+$lt = (Get-Item -LiteralPath "../league-tools/dist/league_tools-$ltVersion-cp310-abi3-win_amd64.whl").FullName
 uv run --isolated --locked --only-group dev --python 3.10 --with $wheel --with $lt python -I -m pytest -q -o 'pythonpath=tests scripts' scripts/wad/tests
 ```
 
@@ -86,7 +87,7 @@ Python 也可用 `--samples <目录>` 仅读本地清单。附加 `--bundles <�
 uv run --isolated --locked --with ../league-tools python scripts/check_manifest_samples.py --online --game
 ```
 
-`--game` 先查询 EUW 的实时 LCU / GAME 配对，输出版本和清单地址。随后复用固定的 GAME 16.4 样本，按需提取 Annie 的 `skin0.bin` 到 `skin100.bin`。允许部分编号不存在，至少要有 3 个非空结果，失败项按错误码汇总。这一步需要同级 league-tools 3.0 开发版，实时清单和皮肤读取流量另计。传入 `--samples` 只复用固定清单，实时配对仍需联网。
+`--game` 先查询 EUW 的实时 LCU / GAME 配对，输出版本和清单地址。随后复用固定的 GAME 16.4 样本，按需提取 Annie 的 `skin0.bin` 到 `skin100.bin`。允许部分编号不存在，至少要有 3 个非空结果，失败项按错误码汇总。这一步需要同级 league-tools 3.0，实时清单和皮肤读取流量另计。传入 `--samples` 只复用固定清单，实时配对仍需联网。
 
 Python 对照 2.10.7 的全部物理记录和每个文件的引用顺序。分片摘要按小端 `<QQQII` 编码 Bundle ID、Chunk ID、压缩偏移、压缩长度和展开长度。文件摘要按完整路径排序，保留长度、语言、链接、引用数及每个文件的有序分片摘要。真实区间的字节来自独立解压。缺省和显式参数的差异另用 `tests/rman_sample.py` 构造不同算法的参数表验证。不要从待验实现重新生成预期值。
 
