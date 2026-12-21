@@ -7,12 +7,13 @@
 
 from __future__ import annotations
 
-import sys
+import logging
 from pathlib import Path
 
-from loguru import logger
-
-from riotmanifest import PatcherManifest, RiotGameData, WADExtractor, diff_manifests, diff_wad_headers
+from riotmanifest import Manifest, diff_manifests
+from riotmanifest.diff import diff_wad_headers
+from riotmanifest.extractor import WADExtractor
+from riotmanifest.game import LeagueManifestResolver
 
 MANIFEST_URL = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/BA80B75282F55531.manifest"
 DEFAULT_WAD = "DATA/FINAL/Champions/Annie.wad.client"
@@ -27,14 +28,13 @@ FOCUS_TARGET_FILES = [
 DIFF_OUTPUT_JSON = Path("out") / "manifest_diff_renata_16_3_to_16_4.json"
 DIFF_COLLAPSE_EQUAL_PAIRS = True
 
-MANIFEST_16_3_URL = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/9FE07DA11C89FD5E.manifest"
+MANIFEST_16_3_URL = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/65F094ADF9A65AD2.manifest"
 MANIFEST_16_4_URL = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/BA80B75282F55531.manifest"
 AKSHAN_WAD_PATH = "DATA/FINAL/Champions/Akshan.zh_CN.wad.client"
 AKSHAN_WAD_DIFF_OUTPUT_JSON = Path("out") / "wad_header_diff_akshan_16_3_to_16_4.json"
 
 
-logger.configure(handlers=[{"sink": sys.stdout, "level": "DEBUG"}])
-logger.enable("riotmanifest")
+logger = logging.getLogger(__name__)
 
 
 def _build_skin_bin_paths(max_skin_id: int = 100) -> list[str]:
@@ -55,22 +55,16 @@ def extra_test(min_success_count: int = 3) -> None:
     Raises:
         RuntimeError: 当成功提取数量小于阈值时抛出。
     """
-    manifest = PatcherManifest(file=MANIFEST_URL, path="")
-    extractor = WADExtractor(
-        manifest=manifest,
-        prefetch_chunk_concurrency=6,
-        recommended_max_targets_per_wad=120,
-    )
-
     target_paths = _build_skin_bin_paths(max_skin_id=100)
-    outputs = extractor.extract_files({DEFAULT_WAD: target_paths})
-    resolved = outputs.get(DEFAULT_WAD, {})
+    with Manifest(MANIFEST_URL, concurrency=6) as manifest, WADExtractor(manifest) as extractor:
+        outputs = extractor.extract_files({DEFAULT_WAD: target_paths})
+    resolved = outputs.files.get(DEFAULT_WAD, {})
 
     success_count = sum(1 for data in resolved.values() if data)
     missing_count = len(target_paths) - success_count
 
     logger.info(
-        "WAD提取完成: wad={}, total_targets={}, success={}, missing={}",
+        "WAD 提取完成 wad=%s total_targets=%d success=%d missing=%d",
         DEFAULT_WAD,
         len(target_paths),
         success_count,
@@ -80,23 +74,21 @@ def extra_test(min_success_count: int = 3) -> None:
     if success_count < min_success_count:
         raise RuntimeError(
             f"提取结果未达到阈值: success={success_count}, required={min_success_count}, "
-            f"wad={DEFAULT_WAD}, manifest={MANIFEST_URL}"
+            f"wad={DEFAULT_WAD}, failure_count={len(outputs.failures)}"
         )
 
 
 def test_game_data() -> None:
-    """手动验证 GAME/LCU 元数据加载。."""
-    rgd = RiotGameData()
-    rgd.load_lcu_data()
-    rgd.load_game_data()
-    print(rgd.latest_lcu())
-    print(rgd.latest_game())
-    print(rgd.available_lcu_regions())
-    print(rgd.available_game_regions())
+    """手动验证 GAME/LCU 元数据加载."""
+    resolver = LeagueManifestResolver()
+    pair = resolver.resolve_manifest_pair("EUW")
+    print(pair.lcu.url)
+    print(pair.game.url)
+    print(pair.version)
 
 
 def test_diff(output_json: Path = DIFF_OUTPUT_JSON) -> None:
-    """手动验证 Manifest 差异并导出美化 JSON。."""
+    """手动验证 Manifest 差异并导出美化 JSON."""
     rep = diff_manifests(
         OLD_MANIFEST_URL,
         NEW_MANIFEST_URL,
@@ -115,7 +107,7 @@ def test_diff(output_json: Path = DIFF_OUTPUT_JSON) -> None:
 
 
 def test_akshan_wad_header_diff(output_json: Path = AKSHAN_WAD_DIFF_OUTPUT_JSON) -> None:
-    """手动验证 Akshan WAD 头差异并导出美化 JSON。."""
+    """手动验证 Akshan WAD 头差异并导出美化 JSON."""
     manifest_report = diff_manifests(
         MANIFEST_16_3_URL,
         MANIFEST_16_4_URL,
@@ -158,7 +150,8 @@ def test_akshan_wad_header_diff(output_json: Path = AKSHAN_WAD_DIFF_OUTPUT_JSON)
 
 
 def main() -> None:
-    """脚本主入口。."""
+    """脚本主入口."""
+    logging.basicConfig(level=logging.INFO)
     # extra_test()
     # test_game_data()
     # test_diff()
