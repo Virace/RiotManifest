@@ -1,83 +1,69 @@
-# Manifest / WAD 差异分析参考
+# Manifest 与 WAD 差异分析
 
-本文件说明差异分析能力与推荐调用流程，完整参数类型与字段表见 [API.md](./API.md#4-差异分析与路径回填)。
-
-核心入口：
-- `diff_manifests` — 文件级差异
-- `diff_wad_headers` — WAD 内部 section 差异
-- `resolve_wad_diff_paths` — 基于 BIN 的 section 路径回填
-- `WADPathProvider` / `ManifestBinPathProvider` — 候选 BIN 路径提供器
-
-## 总体流程
-
-按需要逐层深入：
-
-1. `diff_manifests`：先找出哪些文件有新增、删除、变更或移动
-2. `diff_wad_headers`：针对目标 WAD，定位内部哪些 section 发生了变化
-3. `resolve_wad_diff_paths`：从 BIN 文件提取引用路径，把 section 的 hash 尽量还原为可读路径
-
-如果只需要知道“哪些文件变了”，停在第一步即可。
+用 `diff_manifests` 在本地对比两份清单。需要进一步解释 WAD 内部的变化时，再获取目标 WAD 的目录，用 BIN 提供的路径补全条目。后两步需安装可选的 `wad` 依赖。
 
 ## `diff_manifests`
 
-源码：[src/riotmanifest/diff/manifest_diff.py](../src/riotmanifest/diff/manifest_diff.py)
+```python
+from riotmanifest import Manifest, diff_manifests
 
-比较两个 manifest 的文件级差异，返回 `ManifestDiffReport`。
+base = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/"
+with (
+    Manifest(base + "65F094ADF9A65AD2.manifest") as old,
+    Manifest(base + "BA80B75282F55531.manifest") as new,
+):
+    report = diff_manifests(old, new, flags="zh_CN", pattern=r"\.wad\.client$")
+    print(report.summary)
+    for file in report.changed[:5]:
+        print(file.path, file.changed_fields)
+```
 
-### 常用参数
+Python 负责选择路径和组织报告。一次提交两侧文件行号，Rust 比较长度、链接、语言标记和有序分片序列。物理 Bundle 或偏移发生变化时，只要内容标识不变，文件不会仅因位置调整而标为修改。
 
-| 参数 | 默认值 | 说明 |
-|---|---|---|
-| `old_manifest` / `new_manifest` | 必填 | `PatcherManifest` 实例或清单本地路径 / URL |
-| `flags` | `None` | 按 flag 过滤（单字符串或列表，如 `"zh_CN"`） |
-| `pattern` | `None` | 文件名正则过滤（忽略大小写） |
-| `target_files` | `None` | 仅比较指定路径集合；非空时忽略 `pattern` / `flags` / `filter_source` |
-| `include_unchanged` | `False` | 是否在报告中保留未变化文件 |
-| `detect_moves` | `True` | 是否按内容摘要识别新增与删除之间的路径迁移 |
-| `hash_type_mismatch_mode` | `"loose"` | 跨版本哈希算法变更时的比较策略（`loose` 跳过 chunk_id 对比避免误报，`strict` 严格比对） |
-| `overlap_warning_threshold` | `0.10` | 两份清单公共路径重叠率低于此值时在 `summary.warnings` 中记录告警 |
+| 参数 | 默认值 | 选择规则 |
+| --- | --- | --- |
+| `old_manifest`、`new_manifest` | 必填 | 已打开的 `Manifest`、路径、URL 或完整 RMAN 字节 |
+| `flags`、`pattern` | `None` | 单个或多个语言标记，路径正则忽略大小写 |
+| `include_unflagged_when_flags` | `False` | 有语言筛选时附带公共文件 |
+| `filter_source` | `"both"` | 各自筛选。设为 `"old"` 或 `"new"` 时，以指定侧的筛选结果匹配另一侧 |
+| `target_files` | `None` | 非空时按指定路径比较，忽略正则、语言和过滤基准，并保留未变化项 |
+| `include_unchanged` | `False` | 保留未变化的文件条目 |
+| `detect_moves` | `True` | 用大小、链接和有序内容摘要从新增与删除项中推测路径变化 |
+| `hash_type_mismatch_mode` | `"loose"` | 见下方算法迁移说明 |
+| `overlap_warning_threshold` | `0.10` | 公共路径重叠率低于阈值时附加告警 |
 
-### 返回结构 `ManifestDiffReport`
+16.3 与 16.4 使用不同的分片算法。默认 `loose` 跳过跨算法 ID 比较，仍比较其他属性并在 `summary.warnings` 标明跳过的数量。这种情况下未报告修改也不能证明正文相等。`strict` 将算法变更计入修改。缺少可验证的算法会抛出结构化错误。需要确定本地内容能否复用时，直接用目标版本执行[逐片验证](update.md)。
 
-- `summary`（`ManifestDiffSummary`）：新增、删除、修改、未变化计数、路径重叠率及 `warnings`
-- `added` / `removed` / `changed` / `unchanged`：`ManifestDiffEntry` 元组，包含路径、状态、`old_*`/`new_*` 对比字段、`changed_fields`；若后续做了 WAD 差异分析，对应 `section_diffs` 也会挂在条目上
-- `moved`：`ManifestMovedEntry` 元组，记录内容一致但路径变化的文件（`old_path`、`new_path`、`size`、`chunk_digest`）
+报告 `ManifestDiffReport` 提供 `summary`、`added`、`removed`、`changed`、`unchanged` 和 `moved`。计数反映实际保留的条目，完整未变数量可由 `total_common - changed_count` 计算。推测移动的路径仍计入新增和删除。后续 WAD 分析可直接复用报告关联的两份清单，建议在同一组 `with` 内完成。报告的 JSON 仅包含结果。
 
 ## `diff_wad_headers`
 
-源码：[src/riotmanifest/diff/wad_header_diff.py](../src/riotmanifest/diff/wad_header_diff.py)
+在仓库根目录执行 `uv sync --locked --extra wad` 后，可以按需读取新旧 WAD 的目录。文件级 `diff_manifests` 无需这个可选依赖。
 
-比较两个版本中同一路径 WAD 的内部 section 差异，返回 `WADHeaderDiffReport`。
+显式传入 `target_wad_files` 选择目标，空列表会触发 `ValueError`。传入 `manifest_report` 可复用文件差异报告携带的清单，调用方应在完成目录和 BIN 分析后再关闭它们。只关心少量包内路径时，可用 `inner_paths` 缩小比较范围。
 
-使用要点：
-- **必须显式传入 `target_wad_files`**，避免对全量 WAD 触发大量网络请求；不传会抛出 `ValueError`。
-- 推荐直接传入上一步的 `manifest_report`，复用已解析的 manifest 上下文，无需重复加载。
-- 需要聚焦少量内部文件时，可通过 `inner_paths` 限定待检查的 WAD 内部路径。
+返回的 `WADHeaderDiffReport` 包含以下信息。
 
-返回结果中：
-- `summary`（`WADHeaderDiffSummary`）：各状态 WAD 数量汇总与告警
-- `files`（`tuple[WADFileDiffEntry, ...]`）：每个目标 WAD 的 `wad_path`、`status`、`section_diffs`、`missing_focused_paths`、`warning`
-- `manifest_report`：关联的 `ManifestDiffReport`
+- `summary` 汇总各状态 WAD 数量和告警。
+- `files` 为 `WADFileDiffEntry` 元组，记录 `wad_path`、`status`、`section_diffs`、`missing_focused_paths`、`warning` 和 `failures`。
+- `manifest_report` 是附加了 section 信息的 `ManifestDiffReport`。
 
-其中每条 `WADSectionDiffEntry` 记录单个 `path_hash` 的 `status`、`old_sections`、`new_sections` 以及待回填的 `path`。
+每条 `WADSectionDiffEntry` 按 `path_hash` 分组，保留该哈希下的全部 `old_sections` 与 `new_sections`。签名包含条目大小、压缩大小、类型、子块数、重复标记及目录提供的 `checksum`。只有存储偏移变化时不判定 section 内容变化。无法读取目录时，WAD 状态为 `error`，检查 `failures` 可定位读取阶段和错误码。
 
 ## `resolve_wad_diff_paths`
 
-源码：[src/riotmanifest/diff/wad_path_resolution.py](../src/riotmanifest/diff/wad_path_resolution.py)
-
-解析 WAD 内的 BIN 文件（提取 `bank_units.bank_path`），将可匹配的 section `path_hash` 回填到 `WADSectionDiffEntry.path`，返回新的 `WADHeaderDiffReport`（未命中项保持 `None`）。
+通过 BIN 的 `bank_units.bank_path` 把资源路径回填到对应的 `WADSectionDiffEntry.path`，返回新报告。默认只处理新增、删除、变更的 section。没有匹配路径的条目保持 `None`。多个语言包对应同一根包时，每个版本只需读取一次根包目录。猜测的皮肤 BIN 不存在时跳过，实际读取或解码失败记录在对应 WAD 的 `failures` 中。
 
 ### BIN 数据来源模式（`bin_data_source_mode`）
 
-- `extractor`（默认）：通过 `WADExtractor` 按需拉取目标 BIN，适合常规分散回填场景。
-- `download_root_wad`：先整包下载 root WAD 再从本地解析 BIN，仅建议在需要完整落盘、离线复用且磁盘空间充足时使用。
-  - 默认缓存目录为 `./.cache/wad_root_wad_bin_resolution`（可通过 `root_wad_download_dir` 自定义）；默认在回填完成后自动清理（`cleanup_downloaded_root_wads=True`）。
+- `extractor`（默认）通过 [WADExtractor](./extractor.md) 从固定清单按需读取 BIN，不写入 WAD。
+- `download_root_wad` 通过 `Manifest.download` 下载完整根包到 `root_wad_download_dir`，默认路径为 `./.cache/wad_root_wad_bin_resolution`。默认清理本次新建的临时目录。指定 `cleanup_downloaded_root_wads=False` 可在各自独立的 `run-*` 目录内保留 `old`、`new` 两份数据。地图包默认仍按需读取，传 `download_map_root_wads=True` 才会整包下载。在异步应用中可用 `await asyncio.to_thread(resolve_wad_diff_paths, ...)` 调用同步接口。
 
 ### 路径提供器
 
 `resolve_wad_diff_paths` 需要传入实现 `WADPathProvider` 协议（`collect_paths(wad_path: str) -> tuple[str, ...]`）的对象。
 
-内置默认实现 `ManifestBinPathProvider` 按命名规则生成英雄与地图候选 BIN 路径：
+`ManifestBinPathProvider` 根据命名规则生成英雄与地图候选 BIN 路径，构造时无需传清单。
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
@@ -87,46 +73,39 @@
 | `include_map_bins` | `True` | 是否包含地图通用 BIN（`common.bin`、`mapXX.bin`） |
 | `global_paths` | `()` | 对所有 WAD 生效的额外候选路径 |
 
-## 常用示例
-
-### 文件级差异
+## WAD 内部差异与路径回填
 
 ```python
-from riotmanifest import diff_manifests
-
-report = diff_manifests(old_manifest, new_manifest, flags="zh_CN", pattern="wad.client")
-print(report.summary)
-```
-
-### WAD 内部差异与路径回填
-
-```python
-from riotmanifest import (
+from riotmanifest import Manifest
+from riotmanifest.diff import (
     ManifestBinPathProvider,
     diff_manifests,
     diff_wad_headers,
     resolve_wad_diff_paths,
 )
 
-manifest_report = diff_manifests(old_manifest, new_manifest, flags="zh_CN", pattern="wad.client")
-changed_wads = [entry.path for entry in manifest_report.changed]
-
-wad_report = diff_wad_headers(
-    manifest_report=manifest_report,
-    target_wad_files=changed_wads,
-)
-
-with ManifestBinPathProvider(max_skin_id=100) as provider:
-    resolved_report = resolve_wad_diff_paths(
-        wad_report,
-        path_provider=provider,
-        bin_data_source_mode="extractor",
-    )
+base = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/"
+targets = ["DATA/FINAL/Champions/Akshan.zh_CN.wad.client"]
+with (
+    Manifest(base + "65F094ADF9A65AD2.manifest", expected_id=0x65F094ADF9A65AD2) as old,
+    Manifest(base + "BA80B75282F55531.manifest", expected_id=0xBA80B75282F55531) as new,
+    ManifestBinPathProvider(max_skin_id=0) as provider,
+):
+    manifest_report = diff_manifests(old, new, target_files=targets)
+    wad_report = diff_wad_headers(manifest_report=manifest_report, target_wad_files=targets)
+    resolved_report = resolve_wad_diff_paths(wad_report, path_provider=provider)
+    for item in resolved_report.files:
+        for section in item.section_diffs:
+            print(section.status, section.path or section.path_hash)
+        for failure in item.failures:
+            print(failure.code, failure.stage)
 ```
+
+这两份固定清单中，中文 Akshan 包有一条变化记录。`skin0.bin` 内的引用可把它还原为 `Akshan_Base_VO_events.bnk` 的完整包内路径。
 
 ## 导出 JSON
 
-`ManifestDiffReport` 与 `WADHeaderDiffReport` 均支持直接导出格式化 JSON：
+`ManifestDiffReport` 与 `WADHeaderDiffReport` 均支持直接导出格式化 JSON。
 
 ```python
 # ManifestDiffReport：折叠 old_*/new_* 相同的字段

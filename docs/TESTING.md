@@ -1,120 +1,111 @@
-# RiotManifest 测试与基准文档
+# 测试、安装与性能验证
 
-以下命令均为模板写法，使用占位参数，不包含本机路径。
+从项目根目录执行。Python 包使用 Maturin 和 PyO3，开发环境需要 CPython 3.10+、uv、Rust stable 和平台 C/C++ 构建工具。使用 Web 时另需 Node.js 24、npm 和 `wasm32-unknown-unknown`。运行网络样本前先看数据量与输出路径。
 
-## 前置准备
+## 日常离线检查
 
-```bash
-uv sync
+```sh
+uv lock --check
+uv sync --locked --all-extras
+uv run --locked --all-extras ruff check
+uv run --locked --all-extras pytest -q
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
-## 下载 + 增量更新真实冒烟（固定清单版本）
+首次准备环境可能需要下载依赖。pytest 默认使用离线输入，两个实网测试分别由环境变量启用。原生行为主要通过 Python 和 Web 的实际绑定检查，Cargo 命令同时核对工作区构建。范围明确时可只运行相关文件，例如 `uv run --locked --all-extras pytest -q tests/test_reader.py`。
 
-脚本：`scripts/e2e_update_real.py`（不进入 pytest 收集范围，需单独执行）
+`uv sync` 跟踪项目的 Python 元数据、Cargo 清单、锁文件以及 Python 扩展所用 Rust 源码。切换工具链或怀疑本机仍加载旧扩展时，先退出正在使用该模块的 Python 进程，执行 `uv sync --locked --all-extras --reinstall-package riotmanifest`。常规 Python 修改无需重新编译。
 
-```bash
-uv run python scripts/e2e_update_real.py
+```sh
+rustup target add wasm32-unknown-unknown
+npm --prefix web ci --ignore-scripts
+npm --prefix web run build
+npm --prefix web test
+npm --prefix web run size
+npm pack ./web --dry-run --ignore-scripts
 ```
 
-固定使用 16.3.7457600 与 16.4.7480682 两个 lol-game-client 清单
-（链接索引来源 `Morilli/riot-manifests`），覆盖：全量下载 → 人为损坏后
-`REPAIR` 修复 → 跨版本增量更新（含 HKDF→BLAKE3 哈希迁移边界），
-每步以 chunk 级哈希验证收尾。建议在发版前手动执行一次。
+Web 普通构建输出到 `web/dist`，调试构建和体积统计见 [Web 文档](web.md)。原生符号与脱敏材料见[诊断说明](diagnostics.md)。
 
-## Manifest 下载压力测试
+## 从源码包安装
 
-```bash
-RIOT_PERF_RUN=1 uv run pytest -q -s tests/test_manifest_download_speed.py
+```sh
+uv build --no-sources
+uv run --locked --all-extras python scripts/native_notices.py --check
 ```
 
-## 传输层对比测试
+`uv build` 先生成源码包，再从源码包构建本机 wheel。源码包保留共享的 Cargo 工作区和锁文件，wheel 只装 Python 包、对应平台的原生扩展、类型声明和元数据。Rust 依赖更新后，用 `python scripts/native_notices.py` 重新生成第三方声明并核对变更。Web 包的声明在打包时独立生成。
 
-```bash
-RIOT_TRANSPORT_BENCH_RUN=1 RIOT_TRANSPORT_MODE=both uv run pytest -q -s tests/test_downloader_transport_compare.py
+下面用 PowerShell 确认安装的是本次构建的文件。已有多个平台的 wheel 时按实际平台指定文件名。
+
+```powershell
+$version = uv version --short
+$wheel = (Get-Item -Path "dist/riotmanifest-$version-cp310-abi3-win_amd64.whl").FullName
+uv run --isolated --no-project --python 3.10 --with $wheel python -I .github/scripts/check_wheel.py $version
+uv run --isolated --no-project --python 3.12 --with "${wheel}[wad]" python -I .github/scripts/check_wheel.py $version --extra wad
+uv run --isolated --no-project --python 3.12 --with "${wheel}[edge]" python -I .github/scripts/check_wheel.py $version --extra edge
 ```
 
-## BIN 回填测试脚本
+检查版本、ABI 标签、原生模块、类型声明、许可证和第三方声明、依赖隔离及截断清单的错误字段。CI 在独立环境安装 wheel 后运行 pytest。发布工作流另行校验标签与 main 的关系，并为 Windows、Linux 和 macOS 构建 wheel。开发快照不能触发正式发布。
 
-脚本：`scripts/test_wad_diff_with_bin_report.py`
+## 固定的真实 RMAN
 
-```bash
-uv run python scripts/test_wad_diff_with_bin_report.py \
-  --old-manifest '<old_manifest_url_or_path>' \
-  --new-manifest '<new_manifest_url_or_path>' \
-  --flags '<locale_flag>' \
-  --pattern '\\.wad\\.client$' \
-  --bin-data-source-mode 'extractor' \
-  --output-report 'out/manifest_diff_with_section_paths.json' \
-  --output-wad-report 'out/wad_diff_with_section_paths_debug.json' \
-  --output-timing 'out/wad_diff_with_section_paths_timing.json'
+[共享样本表](../scripts/manifest_samples.json)保留清单 SHA-256、结构预期、目标区间和期望字节。原始文件可从 `https://lol.secure.dyn.riotcdn.net/channels/public/releases/<ID>.manifest` 获取。四份清单共约 62 MiB，五个区间另需 13,443 字节 Bundle 正文，重试和 HTTP 开销另计。
+
+| 清单 ID | 版本 | 文件 | 物理分片 | 有序引用 | 缺省参数文件 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `02E01938AE89B069` | LCU 16.24 | 196 | 97,833 | 171,421 | 115 |
+| `65F094ADF9A65AD2` | GAME 16.3 | 4,720 | 1,183,956 | 1,600,778 | 254 |
+| `BA80B75282F55531` | GAME 16.4 | 4,720 | 540,896 | 1,255,383 | 4,466 |
+| `71598DE0893FA296` | GAME 16.24 | 4,057 | 619,778 | 1,280,203 | 3,836 |
+
+```sh
+uv run --locked --all-extras python scripts/check_manifest_samples.py --online
+npm --prefix web run smoke
 ```
 
-切换到整包下载模式：
+Python 也可用 `--samples <目录>` 仅读本地清单。附加 `--bundles <目录>` 可在本地读取完整 Bundle 的指定位置，附加 `--online` 则只从 CDN 读取缺少本地来源的部分。Web 的 `smoke` 为显式联网检查。
 
-```bash
---bin-data-source-mode 'download_root_wad'
+Python 对照 2.10.7 的全部物理记录和每个文件的引用顺序。分片摘要按小端 `<QQQII` 编码 Bundle ID、Chunk ID、压缩偏移、压缩长度和展开长度。文件摘要按完整路径排序，保留长度、语言、链接、引用数及每个文件的有序分片摘要。真实区间的字节来自独立解压。缺省和显式参数的差异另用 `tests/rman_sample.py` 构造不同算法的参数表验证。不要从待验实现重新生成预期值。
+
+## 下载、修复与跨版本更新
+
+```sh
+uv run --locked --all-extras python scripts/e2e_update_real.py
 ```
 
-## downloader 多轮基准脚本
+固定 16.3 和 16.4 两代 GAME 清单，验证仅检查、首次安装、单字节损坏修复、失败不推进状态和 HKDF → BLAKE3 的增量更新。每步使用真实目标分片和独立 SHA-256 检查四个中文 WAD。可传 `--samples <目录>` 复用原始清单，Bundle 仍需网络。默认在 `.temp/rust-core-3/update/` 下建立新目录，或用 `--output` 指定尚未存在的目录。请勿传入实际安装目录。
 
-脚本：`scripts/bench_downloader.py`
+## 规划与下载基准
 
-```bash
-uv run python scripts/bench_downloader.py \
-  '<manifest_url_or_path>' \
-  --flag '<locale_flag>' \
-  --pattern 'wad.client' \
-  --concurrency 16 \
-  --rounds 3 \
-  --output-json 'out/downloader_bench_summary.json'
+以下命令假设本地已有 `71598DE0893FA296.manifest`。第一条只创建计划，无需 Bundle 和磁盘预分配。第二条仅下载一个版本文件，使用独立的新输出路径。
+
+```sh
+uv run --locked --all-extras python scripts/bench_downloader.py 71598DE0893FA296.manifest --flag '' --pattern '.*' --plan-only
+uv run --locked --all-extras python scripts/bench_downloader.py 71598DE0893FA296.manifest --flag '' --pattern '^compat-version-metadata\.json$' --rounds 3 --output-root .temp/download-bench/files --output-json .temp/download-bench/result.json --keep-output
 ```
 
-仅查看下载计划（dry-run）：
+`--dry-run` 也只输出计划。用 `--flag zh_CN --pattern '\.wad\.client$' --max-files 3` 限制真实样本。省略 `--flag` 的默认筛选为 `ja_JP`。比较 `--gap-tolerance`、`--full-bundle-threshold`、`--bundle-urls` 和 `--concurrency` 时固定其余参数，记录设备、版本、节点、输入、轮次及缓存状态。
 
-```bash
-uv run python scripts/bench_downloader.py \
-  '<manifest_url_or_path>' \
-  --flag '<locale_flag>' \
-  --pattern 'wad.client' \
-  --concurrency 16 \
-  --rounds 3 \
-  --dry-run
+区分纯规划时间、请求数、有效压缩字节、合并间隙、实际响应体和最终展开量。端到端吞吐包含写盘。作业 P50、P95 和 P99 用于观察重试及尾部等待，样本很少时只看实际耗时。
+
+### 可选联网测试
+
+以下为 Bash 示例。用环境变量控制测试当次的样本，避免误跑全部中文 WAD。测速测试会查询实时 GAME 版本，默认目标为 512 MiB。传输对照的 `both` 顺序轮换 aiohttp 和 urllib3 并核对输出。选择 `rust` 或 `all` 时需外部实验模块 `RIOT_TRANSPORT_NATIVE_MODULE`，发行包不提供 Rust HTTP 后端。
+
+```sh
+RIOT_PERF_RUN=1 RIOT_PERF_TARGET_MB=32 uv run --locked --all-extras pytest -q -s tests/test_manifest_download_speed.py
+RIOT_TRANSPORT_BENCH_RUN=1 RIOT_TRANSPORT_MODE=both RIOT_TRANSPORT_ROUNDS=2 RIOT_TRANSPORT_PATTERN='/(Akshan|Alistar|Rammus)\.zh_CN\.wad\.client$' uv run --locked --all-extras pytest -q -s tests/test_downloader_transport_compare.py
 ```
 
-仅输出作业规划统计（作业数 / 整包数 / 请求与浪费字节 / 作业尺寸分位），
-用于对比 `gap_tolerance`、`full_bundle_threshold` 等参数的粒度效果：
+## 版本与包内路径
 
-```bash
-uv run python scripts/bench_downloader.py '<manifest_url_or_path>' --plan-only
+[版本检查示例](game.md#检查已有清单)给出 16.5 的固定 EUW1 Windows LCU / GAME 清单。核对 BIN 回填时，可指定单个 Akshan 中文 WAD。
+
+```sh
+uv run --locked --all-extras python scripts/test_wad_diff_with_bin_report.py --old-manifest 65F094ADF9A65AD2.manifest --new-manifest BA80B75282F55531.manifest --target-wad DATA/FINAL/Champions/Akshan.zh_CN.wad.client --max-skin-id 0 --bin-data-source-mode extractor --output-report out/manifest.json --output-wad-report out/wad.json --output-timing out/timing.json
 ```
 
-基准输出中 `throughput` 为全轮平均吞吐，`peak_seg` 为里程碑段速峰值；
-稀疏选择场景（如单个 WAD）受请求延迟主导，平均低于峰值属预期。
-
-
-## 真实 manifest 样本
-
-开发期如果要手动验证 `LeagueManifestInspector` 或版本提取链路，可直接使用 `Morilli/riot-manifests`。
-该仓库的 `LoL/<region>/<platform>/<artifact>/*.txt` 文件内容就是原始 manifest URL。
-
-当前已验证的一组 EUW1 Windows 样本：
-
-- `LoL/EUW1/windows/league-client/16.5.751.8496.txt`
-- `LoL/EUW1/windows/lol-game-client/16.5.7511533.txt`
-
-可用下面的 smoke 命令快速验证：
-
-```bash
-uv run python - <<'PY'
-from riotmanifest import LeagueManifestInspector
-
-inspector = LeagueManifestInspector()
-pair = inspector.inspect_pair(
-    "https://lol.secure.dyn.riotcdn.net/channels/public/releases/8E78E3C2EFDB30F0.manifest",
-    "https://lol.secure.dyn.riotcdn.net/channels/public/releases/79CFFE595C2B0C01.manifest",
-)
-print(pair.match_reason)
-print(pair.version.lcu.display_version)
-print(pair.version.game.display_version)
-PY
-```
+默认按需读取条目。选择 `download_root_wad` 会下载完整根包，流量和磁盘需求见[差异分析](diff.md)。

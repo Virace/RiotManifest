@@ -1,176 +1,125 @@
-# 增量更新参考
+# 增量更新与修复
 
-本文件说明基于本地校验与状态存档的增量更新流程，完整签名与字段表见 [API.md](./API.md#2-增量更新与状态存档)。
+`ManifestUpdater` 按目标版本的分片位置验证本地数据，只取回缺口。需要把多个产品的下载放进同一个并发池时，使用 `sync_many`。只想完整下载指定文件、完全不读写安装状态时，可以直接调用 [`Manifest.download`](manifest.md)。
 
-核心入口：
-- `ManifestUpdater` — 单清单增量更新 / 修复
-- `SyncTarget` / `sync_many` — 多清单联合同步（共享 worker 池与统一进度流）
-- `SyncMode` / `FileAction` / `UpdateResult` — 同步模式与结果模型
-- `ManifestArchive` / `InstalledState` — `.rman/` 状态存档管理
-
-## 与直接下载的区别
-
-- **`PatcherManifest.download_files_concurrently()`**：无状态下载，不读写 `.rman/` 状态，也不删除旧文件。
-- **`ManifestUpdater.sync()`**：受管理增量同步，会复用本地已有数据、仅下载缺失 chunk，并默认维护 `.rman/installed.json` 记录已确认落盘的文件，以便后续快速跳过未变化文件和安全清理过期文件。
-
-同步时的单文件处理逻辑：
-
-| 本地情况 | 行为 |
-|---|---|
-| 目标文件不存在 | 全量下载 |
-| 目标文件已存在（未记录在安装状态中，或清单显示已变更） | 按新清单 chunk 偏移逐块校验本地数据，命中复用、缺失补洞下载 |
-| 清单显示未变化、已记录在当前安装状态中，且本地普通文件大小一致 | 直接快速跳过，不重复读取校验 |
-
-校验采用固定偏移比对：按新清单中每个 chunk 的文件偏移读取本地对应位置并核对哈希（不做滑动窗口搜索）。只要块位置未变即可命中，通常能复用版本间绝大多数数据。
-
-## 快速上手
+## 预估流量并同步
 
 ```python
 import asyncio
-from riotmanifest import ManifestUpdater, PatcherManifest
+from pathlib import Path
+
+from riotmanifest import Manifest
+from riotmanifest.update import ManifestUpdater, SyncMode
 
 
 async def main() -> None:
-    manifest = PatcherManifest(
-        "https://lol.secure.dyn.riotcdn.net/channels/public/releases/CB3A1B2A17ED9AAB.manifest",
-        path="./out",
-    )
-    updater = ManifestUpdater(manifest)
+    source = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/BA80B75282F55531.manifest"
+    with Manifest(source) as manifest:
+        updater = ManifestUpdater(manifest, Path("game"))
+        files = ["DATA/FINAL/Champions/Alistar.zh_CN.wad.client"]
+        estimate = await updater.sync(files, mode=SyncMode.VERIFY_ONLY)
+        print(estimate.incomplete_files, estimate.missing_bytes, estimate.planned_bytes)
 
-    files = list(manifest.filter_files(flag="zh_CN", pattern="wad.client"))
-    result = await updater.sync(files)
-
-    print(f"下载 {result.downloaded_bytes} 字节，复用 {result.reused_bytes} 字节")
+        result = await updater.sync(files)
+        print(result.committed_files, result.downloaded_bytes, result.reused_bytes)
+        for failure in result.failures:
+            print(failure.paths, failure.error.stage, failure.error.code)
+        for name, error in result.cleanup_failures.items():
+            print(name, error.code, error.context.get("errno"))
 
 
 if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-首次运行没有历史状态时，会自动对已存在文件执行“逐块校验 + 缺口下载”；成功后将清单与本次确认的文件写入 `.rman/installed.json`。后续对同一清单分批同步其他文件时会累积记录，不会把一次部分同步误记为完整安装。
+`files` 接受逻辑路径或属于该清单的 `File` 对象，传 `None` 表示全部文件。更新器按首次出现的顺序去重，跳过清单链接。重复使用一次筛选的结果时，先把 `manifest.filter_files(...)` 的迭代器转为列表。
 
-## `ManifestUpdater`
+### 同步模式
 
-### 构造参数
+| `SyncMode` | 读取与写入行为 |
+| --- | --- |
+| `AUTO` | 默认。已受管文件的内容标识和本地元数据均未变化时直接跳过，其余执行固定位置验证 |
+| `REPAIR` | 逐片验证全部选中文件，修复损坏、截断、缺失或多余的内容 |
+| `VERIFY_ONLY` | 只读本地目标，不请求 Bundle、不创建目录、不变更状态或读取旧清单。即使没有网络传输缺口，也应检查 `incomplete_files` |
+| `FORCE_FULL` | 忽略本地内容，重新获取所有已选普通文件 |
 
-- `manifest`：目标（新）清单，其 `path` 即输出根目录。
-- `old_manifest`：可选旧清单（路径 / URL / `PatcherManifest` 实例）。不传时自动从 `<output>/.rman/installed.json` 加载。注意：仅传 `old_manifest` 只提供 diff 提示，只有同时命中本地受管文件记录的路径才允许快速跳过、移动或删除。
-- `archive`（keyword-only，默认 `True`）：是否在输出目录读写 `.rman/` 存档。设为 `False` 时完全不接触 `.rman/`，不执行跳过、移动或清理，适合输出目录不由本库管理的场景。
+怀疑磁盘损坏时使用 `REPAIR`。快速跳过只检查上次记录的内容标识和当前文件大小、设备号、文件身份与时间戳。元数据未变的内容损坏仍可能被跳过。
 
-### `sync(...)`
+`verify_file_chunks(file, path)` 是单文件的同步只读入口，返回 `exists`、`complete`、`reused_bytes`、`missing_bytes`。例如空文件缺失、文件正文正确但尾部多出若干字节时，`missing_bytes` 可以为零，`complete` 仍为假。
 
-- `files`：目标文件列表（如 `filter_files` 的结果）；`None` 表示全部文件。
-- `mode`：同步模式，见下方 [`SyncMode`](#syncmode)。
-- `remove_deleted`（默认 `True`）：是否删除旧清单有、新清单不再需要的受管文件（含移动后的旧路径）。**只删除安装状态中明确记录的受管路径，不会碰目录里的陌生文件。** 设为 `False` 时保留磁盘文件，但新状态不再继续管理它们。
-- `concurrency_limit` / `progress_callback` / `progress_interval_seconds`：透传给下载调度器。
+### 原生验证和写入
 
-返回 `UpdateResult`。部分文件失败时**不抛异常**：失败文件记入 `failed`，bundle 失败详情记入 `failures`，对应旧文件保持原样，且本轮不执行清理、不更新 `installed.json`。
+Rust 按新清单中的逻辑偏移读取本地文件，用目标算法校验每个分片。跨版本算法切换会使旧摘要失效，但相同位置的实际内容仍可能命中。相同分片出现在多个位置时，每个位置独立核对。下载时同一清单内的相同需求合并传输，解压校验后写入所有目标。
 
-## 多清单联合同步 `sync_many`
+文件省略参数索引且存在有效第 0 项时采用该项。参数表缺失、显式越界和未知算法分别报告 `missing_parameters`、`invalid_parameter`、`unsupported_hash`，阶段为 `parameters`。无法验证的数据不计为命中。
 
-需要同时同步多个清单（例如 LCU + GAME）时，使用 `sync_many` 共享同一个下载 worker 池和一条按字节加权的全局进度流：
+## 安装状态和文件保护
+
+`ManifestUpdater(manifest, output_dir, *, old_manifest=None, archive=True)` 直接接收安装目录。默认在该目录维护 `.rman/installed.json`。若只使用本地校验和补洞，可以传 `archive=False`，此时不访问状态目录，不依据历史记录跳过、移动或清理文件。
+
+3.0 的 schema 3 记录清单 ID、更新时间以及已确认文件的相对路径、文件身份、校验算法、有序分片摘要和分片长度。读取覆盖范围的公开入口如下。
 
 ```python
-from riotmanifest import SyncTarget, sync_many
+from riotmanifest.update import ManifestArchive
+
+state = ManifestArchive("game").load_installed()
+if state is not None:
+    print(state.manifest_id, state.files)
+```
+
+- 状态仅覆盖已确认的文件。同一版本分批同步时会累积覆盖。切换版本时，未选中文件只有在内容标识和本地元数据仍匹配时才继承。
+- 旧版、未知或损坏的状态不授予管理权限。首次成功同步后写入新格式。更新器不再存放原始 RMAN、清单 URL 或完整本机路径，也不清理历史 `.rman/manifests/` 目录。
+- `old_manifest` 可传清单、路径、URL 或字节，在缺少受管信息时帮助区分新增文件和可能的改名。它本身不授权跳过、移动或删除。只有显式指定的同步目标可能被替换。
+- `remove_deleted=True` 默认启用。成功后，仅清理已从新清单消失、仍符合原文件身份且正文重新验证通过的旧受管路径，包括移动源。这个范围由两版清单及受管记录决定，**不会因只同步部分文件而缩小**。不希望清理旧文件时传 `remove_deleted=False`，旧路径留在磁盘上并退出管理。
+- 每个重建目标使用同目录独占的 `.rman-*.rman-tmp`。本地命中会在复制时再次验证，下载部分按分片解压校验，再逐文件原子替换。预留空间应覆盖本批所有需要重建的文件。文件、临时文件或状态在收尾前被替换时可能收到 `target_changed`、`staging_changed` 或 `state_changed`。
+- 发生下载错误时，该目标的失败文件保留原件，其他已成功文件可以提交。只要该目标出现失败，就不推进其安装状态，也不清理其旧文件。单清单提交失败抛出 `ManifestError`，已经原子替换的其他文件不会被回滚。
+- 安装状态写入成功后，若系统拒绝删除已确认的旧文件，`cleanup_failures` 按原相对路径提供错误和系统错误码。旧文件仍在磁盘上，后续不会自动重试。处理前请确认该文件确实不再需要且未被其他程序修改。
+
+## 多清单共享下载
+
+```python
+from riotmanifest.update import SyncTarget, sync_many
 
 results = await sync_many(
     [
-        SyncTarget(manifest=manifest_lcu, files=files_lcu),
-        SyncTarget(manifest=manifest_game, files=files_game, archive=False),
+        SyncTarget(lcu_manifest, "client", files=lcu_files),
+        SyncTarget(game_manifest, "game", files=game_files, archive=False),
     ],
-    concurrency_limit=16,           # 全局并发，缺省取各清单上限的最大值
-    progress_callback=on_progress,  # 跨清单合计的单一进度流
+    concurrency=16,
+    progress_callback=on_progress,
 )
 ```
 
-- 返回与 `targets` 顺序一致的 `list[UpdateResult]`；某个目标失败只影响该目标自身结果与存档。
-- 每个清单保持独立的输出根与 `.rman/` 存档设置（`archive` / `old_manifest` 可分别指定）。
+返回值顺序与 `targets` 一致。各清单独立管理文件、失败和安装状态。默认共享并发上限取各清单设置中的最大值。相同 Bundle ID 在不同清单中仍分别读取。
 
-> **输出根目录要求**：清单内路径相对各自产品的原生安装根，**不同清单不可共用同一输出目录**。例如国服客户端将 LCU 放在 `LeagueClient\` 子目录下，同步 LCU 清单应以 `<游戏根>\LeagueClient` 为输出根，GAME 清单以 `<游戏根>` 为输出根，否则会把 LCU 文件错写到游戏根目录。
+不同清单不能共用输出根。允许使用独立的产品子目录，例如游戏根和其中的 `LeagueClient/` 目录，但父清单不能写入或清理子清单的范围。路径冲突、验证参数异常或无法完成准备时，会在网络传输前中止。下载失败或收尾阶段的文件提交错误按目标分别报告，其他目标仍可提交。
 
-## 进度事件生命周期
+## 如何解读结果
 
-`progress_callback` 收到的 `DownloadProgress` 覆盖整个同步过程，按 `phase` 区分阶段（各阶段内部 `total` / `finished` 口径自洽）：
+| `UpdateResult` 字段 | 单位或意义 |
+| --- | --- |
+| `operation_id` | 关联本次验证、传输、提交、诊断和失败记录 |
+| `actions` | 计划操作。跳过 `SKIP`、本地验证及补洞 `PATCH`、新增 `NEW`、复用原路径内容 `MOVE`、过期 `REMOVE` |
+| `committed_files` | 实际原子替换的相对路径，按选择顺序去重。完全命中且无需重建的 `PATCH` 不在其中 |
+| `planned_bytes` | 压缩域的预计传输量，包含合并间隙 |
+| `transferred_bytes`、`requests`、`retries` | 实际传输正文字节数、请求次数和重试次数 |
+| `downloaded_bytes` | 通过下载补齐且已提交的展开字节数，按写入位置分别累计 |
+| `reused_bytes` | 本地固定位置命中的展开字节数，不包含快速跳过的文件 |
+| `missing_bytes` | 仅验证时的展开缺口，或下载后仍未提交的缺口 |
+| `verify_only`、`incomplete_files` | 是否仅验证，以及只读校验发现的不完整文件 |
+| `failed`、`failures` | 未提交的失败文件、带清单和作业归属的结构化失败明细。安装状态错误可能没有对应文件，应检查 `failures` |
+| `removed`、`cleanup_failures` | 已清理的过期路径（不含移动源）及未能清理的原路径和原因 |
 
-| 层 | `phase` | 含义 | `total` / `finished` 口径 |
-|---|---|---|---|
-| 编排层 | `verify` | 本地逐 chunk 校验进度（周期上报 + 结束快照） | `jobs`=待校验文件数；`bytes`=解压域字节 |
-| 编排层 | `plan_ready` | 计划确定，下载总量已知（包括总量为 0） | `jobs`=bundle 作业数；`bytes`=压缩域字节 |
-| 调度层 | `start` / `tick` / `bundle_completed` / `bundle_failed` / `completed` / `failed` | 网络下载批次 | `jobs`=bundle 作业数；`bytes`=压缩域字节 |
-| 编排层 | `finalize` | staging 提交与清理开始 | 同 `plan_ready`，`finished == total` |
-| 编排层 | `sync_completed` / `sync_failed` | 全程终态（最后一条事件） | 同 `plan_ready`，`finished == total` |
+## 进度与排错
 
-要点：
-- 标准顺序：`verify` → `plan_ready` → 下载阶段 → `finalize` → `sync_completed` / `sync_failed`。
-- `plan_ready` 与下载阶段口径完全一致，可直接用来初始化下载进度条分母；无内容需下载时也会发出（总量为 0），便于区分“尚未开始”和“无需下载”。
-- `FORCE_FULL` 跳过校验，无 `verify` 事件；`VERIFY_ONLY` 顺序为 `verify` → `plan_ready` → `sync_completed`，无下载与 `finalize`。
-- 失败明细以下载阶段事件与最终 `UpdateResult`（`failed` / `failures`）为准。
+`sync` 和 `sync_many` 均接受 `progress_callback` 和 `progress_interval_seconds`。回调可同步或异步，周期默认 1 秒，设为 `None` 或非正值关闭周期事件。同步模式和网络任务决定具体的事件序列。
 
-## `SyncMode`
+1. `verify` 按文件和展开字节汇总原生校验进度。强制全量或无待验证文件时略过。
+2. `plan_ready` 给出压缩传输量与作业数。只读验证也会报告，未实际发送的作业不计成功。
+3. 存在下载任务时发送 `start`、`tick`、`bundle_completed` 或 `bundle_failed`，网络阶段以 `completed` 或 `failed` 结束。
+4. `finalize` 表示开始提交和状态更新，仅验证会略过。
+5. 全程终态为 `sync_completed`、`sync_failed` 或 `sync_cancelled`。取消时停止后续写入并等待已启动的工作线程释放句柄，未提交的临时文件由本轮清理。已完成的原子替换不会回滚。
 
-| 模式 | 行为 |
-|---|---|
-| `AUTO`（默认） | 受管且未变化的文件按类型/大小快速跳过，其余逐 chunk 验证补洞。快速跳过能发现缺失或截断，但无法发现同大小内容损坏；怀疑损坏请用 `REPAIR` |
-| `REPAIR` | 关闭文件级快速跳过，对全部目标逐 chunk 验证并补齐缺口 |
-| `VERIFY_ONLY` | 仅验证并报告缺失字节，不下载、不写盘、不改存档（dry-run） |
-| `FORCE_FULL` | 跳过本地验证，强制全量重新下载 |
+日志默认静默。可通过 `logging.getLogger("riotmanifest.update")` 和 `logging.getLogger("riotmanifest.downloader")` 分别跟踪更新和传输事件，用 `operation_id` 关联。程序应直接读取 `failure.error.code`、`stage`、`retryable` 和 `context`；失败详情不依赖日志。
 
-## `UpdateResult` 关键字段
-
-- `actions`：`dict[str, FileAction]`，计划阶段动作（`SKIP` / `PATCH` / `NEW` / `MOVE` / `REMOVE`）。
-- `committed_files`：本轮实际经 staging 原子提交到目标路径的文件清单。完全命中跳写的 `PATCH`、`REMOVE` 及下载失败文件不计入；统计“实际更新了哪些文件”应使用此字段而非 `actions`。
-- `downloaded_bytes` / `reused_bytes` / `missing_bytes`：解压域下载字节、本地复用字节、未补齐缺口字节。
-- `removed`：实际删除的旧路径列表。
-- `failed` / `failures`：下载失败的文件路径列表，以及 bundle 维度失败详情（底层异常沿 `failure.error.__cause__` 保留）：
-
-```python
-for failure in result.failures:
-    print(f"bundle {failure.bundle_id:016X}: {failure.error}")
-    print(f"  底层原因: {failure.error.__cause__!r}")
-```
-
-- `verify_only`：本次是否为 `VERIFY_ONLY` 运行。
-
-## 哈希校验细节
-
-- 清单中部分文件未显式声明哈希类型（`hash_type=0`），但 `chunk_id` 仍是内容哈希；校验时会自动尝试支持的哈希算法，命中即复用。
-- Riot 跨版本迁移哈希算法（如 HKDF 迁移到 BLAKE3）时，`chunk_id` 会整体变化；内部 diff 采用 `strict` 模式确保不漏检，同时本地校验仍能按内容复用未变化的块。
-
-## 本地状态与磁盘布局
-
-不依赖数据库，全部状态保存在输出目录内：
-
-```text
-<output>/.rman/installed.json              当前安装状态指针
-<output>/.rman/manifests/<ID>.manifest     清单原文存档（仅保留当前与上一份）
-<output>/<file>.rman-tmp                   下载时的临时文件（staging）
-```
-
-- **原子写入**：所有写盘先落入 `.rman-tmp`，整文件就绪后原子替换到目标路径，中断或失败不会损坏已有文件。峰值额外磁盘占用约等于当前正在写入的单个文件大小。
-- **状态格式（schema 2）**：与 Go 项目 `RiotManifestGo` 共享同一格式，两个工具指向同一目录时状态可互认。`files` 字段为排序去重、统一使用 `/` 的 manifest 相对路径：
-
-  ```json
-  {
-    "schema": 2,
-    "manifest_id": "037EC59D5BD7C5D3",
-    "manifest_file": "manifests/037EC59D5BD7C5D3.manifest",
-    "source": "https://example.invalid/releases/037EC59D5BD7C5D3.manifest",
-    "updated_at": "2026-07-29T12:00:00Z",
-    "files": [
-      "Config/description.json",
-      "DATA/FINAL/Maps/Shipping.wad.client"
-    ]
-  }
-  ```
-
-- **旧版状态兼容**：读取到旧版 schema 1 状态（不含 `files` 列表）时，仍可复用其旧清单作 diff 提示，但首次会逐文件校验而不直接跳过或删除；同步成功后自动升级写入 schema 2。
-- **跨版本继承**：升级到新清单时，仅继承内容未变化、仍存在于新清单且磁盘大小正常的受管文件；已变更但本轮未选中的旧文件留在磁盘，不会被新状态误记为已更新。
-
-## 日志与 diff 联动
-
-- 开启 `DEBUG` 日志后，每个 bundle 作业完成会记录 `bundle_id`、`bytes`、`elapsed`、`speed`、`retries`，可按 `record["name"].startswith("riotmanifest")` 路由到独立日志文件排查波动。
-- `ManifestUpdater` 内部直接复用 `diff_manifests` 计算变更；如需单独导出资源变更清单（JSON），直接调用 [`diff_manifests`](./diff.md) 即可。
-
-## 致谢
-
-本模块的校验与同步语义（chunk 固定偏移校验、`hash_type` 自动探测与模式划分）参考了 [moonshadow565/rman](https://github.com/moonshadow565/rman) 的实现。
+真实版本验证可按 [测试说明](TESTING.md) 单独运行 `scripts/e2e_update_real.py`。固定 16.3 和 16.4 的四个中文 WAD，同步检查文件正文 SHA-256 以及目标版本分片校验结果。

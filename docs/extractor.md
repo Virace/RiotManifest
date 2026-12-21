@@ -1,100 +1,66 @@
-# WADExtractor 参考
+# 按需读取 WAD
 
-本文件说明 `WADExtractor` 的适用场景、缓存与预取机制，完整参数与返回类型见 [API.md](./API.md#3-wad-按需提取)。
+在仓库根目录执行 `uv sync --locked --extra wad`，然后从 `riotmanifest.extractor` 导入 `WADExtractor`。清单查询、版本发现和文件级差异分析只需基础安装。
 
-源码位置：[src/riotmanifest/extractor/wad_extractor.py](../src/riotmanifest/extractor/wad_extractor.py)
+## 直接读取一条语音
 
-## 适用场景
-
-`WADExtractor` 适合直接从远程 WAD 中按需提取少量小文件（如 BIN、JSON、配置），避免为了几个文件下载整个 WAD 包。
-
-如果单个 WAD 需要提取大量文件、需要完整 WAD 落盘，或后续要反复离线解包，先用 `PatcherManifest` 下载完整 WAD 再本地处理通常更快。
-
-## 工作流程
-
-`WADExtractor` 不依赖本地 WAD 文件，支持上下文管理器（`with WADExtractor(manifest) as extractor:`）：
-
-1. 在 `PatcherManifest` 中定位目标 `wad.client`
-2. 按 Range 读取并解析 WAD 头部
-3. 定位目标内部文件对应的 section
-4. 仅下载必要的 chunk 并解压切片，返回字节或直接写盘
-
-## 构造参数
+以下示例使用固定的 GAME 清单，通过 WAD 条目流打开 WPK，再按媒体 ID 读取一条 WEM。中文资源位于 `zh_CN` 语言包，包内路径沿用该版本 BIN 记录的 `en_US`。
 
 ```python
-WADExtractor(
-    manifest,
-    bundle_url=None,
-    cache_max_bytes=128 * 1024 * 1024,
-    cache_max_entries=512,
-    retry_limit=5,
-    prefetch_chunk_concurrency=16,
-    recommended_max_targets_per_wad=120,
-)
+from league_tools.formats import WPK
+
+from riotmanifest import Manifest
+from riotmanifest.extractor import WADExtractor
+
+url = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/71598DE0893FA296.manifest"
+wad = "DATA/FINAL/Champions/Yasuo.zh_CN.wad.client"
+wpk = "ASSETS/Sounds/Wwise2016/VO/en_US/Characters/Yasuo/Skins/Base/Yasuo_Base_VO_audio.wpk"
+
+with Manifest(url, expected_id=0x71598DE0893FA296) as manifest, WADExtractor(manifest) as extractor:
+    with extractor.open_entry(wad, wpk) as stream, WPK(stream) as media:
+        wem = media.read_wem(1578307795)
+        print(len(wem))  # 16074
+    print(manifest.stats.requests, manifest.stats.transferred_bytes)
 ```
 
-| 参数 | 默认值 | 说明 |
-|---|---|---|
-| `manifest` | 必填 | `PatcherManifest` 实例 |
-| `bundle_url` | `None` | 可选覆盖 bundle 基础 URL；不传则复用 `manifest` 的地址 |
-| `cache_max_bytes` | `128 MiB` | chunk 解压缓存最大字节数（`0` 禁用） |
-| `cache_max_entries` | `512` | chunk 解压缓存最大条目数（`0` 禁用） |
-| `retry_limit` | `5` | 单个 chunk 下载重试次数 |
-| `prefetch_chunk_concurrency` | `16` | 批量预取并发线程数 |
-| `recommended_max_targets_per_wad` | `120` | 单 WAD 建议提取目标数上限；超过时跳过并发预取（不阻止提取） |
+`Manifest` 负责定位并校验 RMAN 分片。`league-tools` 解析 WAD 目录和条目压缩格式。类型 0 可直接读取指定区间，类型 4 按所需子块解压。单独压缩为一个流的条目可能需要先完整解压。实际传输量还受 RMAN 分片边界和缓存命中情况影响。
 
-## 常用方法
+## 选择读取入口
 
-### `extract_files(wad_file_paths)`
+| 方法 | 返回结果和有效期 |
+|---|---|
+| `get_wad_header(wad_file)` | `WADHeader` 目录快照。离开上下文后仍可检查 `version`、`files` 和 `get_hash(path)` |
+| `open_wad(wad)` | 在 `with` 内使用 `league_tools.formats.WAD`，适合在同一个目录中打开多个条目 |
+| `open_entry(wad, path)` | 在 `with` 内使用支持 `read`、`seek` 和 `tell` 的条目流。`path` 可传包内路径或整数路径哈希 |
+| `extract_files(wad_file_paths)` | `ExtractionResult[bytes]`，完整读取指定条目，适合少量 BIN、JSON 等小文件 |
+| `extract_files_to_disk(wad_file_paths, output_dir)` | `ExtractionResult[Path]`，逐条写入 `<output_dir>/<WAD 文件名>/<包内路径>` |
 
-批量提取多个 WAD 内的文件并返回内存字节：
+传入 WAD 时优先使用清单完整路径。仅给文件名或忽略大小写时必须能唯一匹配。前三个方法也接受所属清单的 `File`。同一包内如果一个哈希命中多个条目，`open_entry` 会报告歧义。使用 `open_wad` 后可通过 `archive.find_entries(path)` 查看全部匹配并自行选择。
+
+## 批量提取与失败明细
 
 ```python
-from riotmanifest import PatcherManifest, WADExtractor
+from riotmanifest.extractor import WADExtractor
 
-manifest = PatcherManifest(manifest_url, path="")
-with WADExtractor(manifest) as extractor:
-    payload = extractor.extract_files(
-        {
-            "DATA/FINAL/Champions/Ahri.wad.client": [
-                "data/characters/ahri/skins/skin0.bin",
-            ]
-        }
-    )
-# 返回格式：{"DATA/FINAL/Champions/Ahri.wad.client": {"data/.../skin0.bin": b"..."}}
+url = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/71598DE0893FA296.manifest"
+wad = "DATA/FINAL/Champions/Yasuo.wad.client"
+path = "data/characters/yasuo/skins/skin0.bin"
+
+with WADExtractor(url, cache_bytes=64 << 20) as extractor:
+    result = extractor.extract_files({wad: [path]})
+    payload = result.files[wad][path]
+    for failure in result.failures:
+        print(failure.code, failure.stage, failure.retryable)
+    if payload is not None:
+        print(len(payload))
 ```
 
-### `extract_files_to_disk(wad_file_paths, output_dir)`
+`result.files` 保留输入的两层路径。缺失、目录损坏、下载或解码失败时，对应值为 `None`，其余条目继续处理。`result.failures` 中每个 `ExtractionFailure` 都有 `wad`、`path`、`code`、`stage`、`retryable` 和 `context`。写盘时拒绝绝对路径、设备名、目录越界和途经符号链接或 Windows 重解析点的路径。同一批的多个目标如果落在相同路径或互为父子，所有冲突项都会失败。安全的条目独立原子替换，成功项返回绝对路径。需要在首个失败时停止，可直接使用 `get_wad_header` 或 `open_entry` 并捕获 `ManifestError`。
 
-与 `extract_files()` 相同，但直接将结果写入 `<output_dir>/<wad文件名>/<内部路径>` 并返回文件路径字典：
+## 生命周期与缓存
 
-```python
-outputs = extractor.extract_files_to_disk(
-    {
-        "DATA/FINAL/Maps/Shipping/Map11/Map11.wad.client": [
-            "data/maps/shipping/map11/map11.bin",
-        ]
-    },
-    output_dir="./out_wad",
-)
-```
+- `WADExtractor(manifest)` 借用现有 `Manifest`，提取器退出后清单仍可用。可在同一清单上复用已验证的分片，通过 `manifest.stats` 查看传输量、命中次数和缓存字节数。
+- `WADExtractor(source, **options)` 接受清单路径、URL 或 RMAN 字节。文件名包含完整 16 位十六进制清单标识时，默认使用这个标识校验输入。显式 `expected_id` 优先。它把 `bundle_urls`、`range_source`、`cache_bytes`、`max_retries` 等选项传给新建的 `Manifest`，退出时关闭清单。传入现有清单时，应在创建清单时设置这些选项。
+- 需要完整 WAD 落盘时，在异步函数中调用 `await manifest.download([wad], output_dir)`。只想比较目录或回填 BIN 引用，可使用 [WAD 差异分析](./diff.md#diff_wad_headers)。
 
-### 其他方法
-
-- `get_wad_header(wad_file)`：读取并解析 WAD 头部对象（用于底层调试或差异分析）。
-- `clear_cache()` / `close()`：清空 chunk 解压缓存。
-- `cache_stats()`：返回当前缓存命中与容量统计。
-
-## 缓存与预取
-
-- **跨 WAD 缓存复用**：缓存键为 `(bundle_id, chunk_id)`，多个小文件或多个 WAD 共用同一 chunk 时不会重复下载。
-- **全局去重预取**：批量提取时会先汇总所有目标 WAD 需要的 section，按 `(bundle_id, chunk_id)` 全局去重后再并发预取。
-- **跳过预取阈值**：当单个 WAD 的目标数超过 `recommended_max_targets_per_wad`（默认 120）时，会跳过该 WAD 的并发预取并输出告警，避免请求过多导致调度开销过高。
-
-## 错误处理
-
-当目标 WAD 不存在、WAD 头解析失败、chunk 拉取/解压失败或目标内部路径不存在时，`extract_files()` 与 `extract_files_to_disk()` 不会中断整批任务，而是将失败条目映射为 `None`，并记录对应错误日志。
-
-## 延伸阅读
-
-`WADExtractor` 也是 `resolve_wad_diff_paths()` 默认的 BIN 数据来源，差异分析用法见 [diff.md](./diff.md)。
+3.0 的提取器复用清单缓存。原来的 `cache_stats()`、`clear_cache()`、独立预取阈值和缓存条目数选项已移除。用 `cache_bytes=0` 关闭已验证分片的热缓存，或关闭拥有该缓存的 `Manifest` 释放资源。
