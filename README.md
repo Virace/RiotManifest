@@ -54,6 +54,15 @@ with Manifest(url, expected_id=0x71598DE0893FA296) as manifest:
 
 ## 开发与构建
 
+| 目录 | 用途 |
+| --- | --- |
+| `crates/rman-core/` | Python 与 Web 共用的 RMAN 索引、区间规划和校验规则 |
+| `crates/rman-native/`、`crates/rman-python/`、`src/riotmanifest/` | 原生执行、PyO3 绑定和 Python 公共接口 |
+| `crates/rman-wasm/`、`web/` | Wasm 绑定和 TypeScript 读取器，包含 Fetch、缓存和 Worker |
+| `tests/`、`web/test/`、`scripts/` | Python 测试、Web 测试、实网验证及维护脚本 |
+
+在仓库根目录执行以下命令。
+
 ```sh
 uv sync --locked --all-extras
 uv run --locked --all-extras pytest -q
@@ -63,7 +72,7 @@ cargo test --workspace --locked
 uv build --no-sources
 ```
 
-Python 的 wheel 和源码包输出到 `dist/`。Web 使用 Node.js 24 和 `wasm32-unknown-unknown` 目标，构建命令如下。
+Web 使用 Node.js 24 和 `wasm32-unknown-unknown` 目标。
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -72,6 +81,8 @@ npm --prefix web run build
 npm --prefix web test
 npm --prefix web run size
 ```
+
+根目录的 `dist/` 存放 Python wheel 和源码包。Web 构建输出到 `web/dist/`，浏览器直接加载其中的 JS 和 Wasm。需要 npm 压缩包时，在根目录已有 `dist/` 的情况下运行 `npm pack ./web --pack-destination dist --ignore-scripts`。两端编译 Rust 时共用 Cargo 的 `target/`，该目录可重新生成。实网演练、基准和差异报告默认写入 `.temp/` 下各自的子目录。
 
 [API 参考](docs/API.md)列出模块、参数和返回类型。[测试与基准](docs/TESTING.md)说明离线验证、实网演练、安装检查和性能计量。
 
