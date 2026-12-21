@@ -30,7 +30,7 @@ with Manifest(url, expected_id=0x71598DE0893FA296) as manifest:
 这次读取跨两个 RMAN 分片。打开文件时只查询索引，读取时才取覆盖目标的压缩区间，解压和验证后返回 4 字节。无需安装游戏或保存整份 WAD。原始清单的网络开销另计。
 
 - 完全离线时使用 `Manifest("game.manifest", range_source="bundles")`，目录中使用 `<16 位大写十六进制 ID>.bundle` 文件名。
-- Python 同步流、异步请求、取消和缓存见[区间读取](docs/reader.md)。需要选择具体皮肤或语音时，安装 `wad` 可选依赖，见 [WAD 提取](docs/extractor.md)。
+- Python 同步流、异步请求、取消和缓存见[区间读取](docs/reader.md)。读取皮肤或语音时，由应用把文件源交给 league-tools 3.0，见 [WAD 提取](docs/extractor.md)。
 - 浏览器使用 [Web 包](docs/web.md)，支持本地字节、Fetch 和 Worker，64 位字段用 `bigint`。跨域响应未公开 `Content-Range` 时，默认严格模式会明确失败。
 - GAME 版本接口缺少浏览器跨域许可。纯前端可[手填清单 ID](docs/web.md#从原始清单开始)，自动更新可由 [Node.js 或 Python 后端查询](docs/web.md#在网页中发现-game-版本)。
 
@@ -41,14 +41,14 @@ with Manifest(url, expected_id=0x71598DE0893FA296) as manifest:
 | 查语言、路径和物理分片 | `Manifest.files`、`filter_files`、`chunk_locations` | [清单与下载](docs/manifest.md) |
 | 估算流量、完整下载 | `plan_download(manifest, files)`、`await manifest.download(files, output_dir)` | [作业规划与进度](docs/manifest.md#批量下载) |
 | 仅验证、修复或增量更新 | `await ManifestUpdater(manifest, output_dir).sync(...)`、`sync_many` | [状态和原件保护](docs/update.md) |
-| 比较两个版本 | `diff_manifests`、`diff_wad_headers`、`resolve_wad_diff_paths` | [差异与路径回填](docs/diff.md) |
+| 比较两个版本的文件 | `diff_manifests` | [文件差异](docs/diff.md) |
 | 查询 LoL 区域、版本和清单 | `LeagueManifestResolver`、`LeagueManifestInspector` | [游戏版本](docs/game.md) |
 | 优选批量下载节点 | `EdgeSelector` | [边缘优选](docs/edge.md) |
 
 ## 从 2.x 迁移
 
 - 用 `Manifest(source)` 打开清单，下载时显式传入输出目录。文件和分片是绑定到原生索引的只读视图。没有纯 Python 回退或旧类名适配层。
-- 游戏入口从 `riotmanifest.game` 导入，提取器从 `riotmanifest.extractor` 导入。按需安装 `wad` 或 `edge`。基础安装可独立解析、读取、比较、下载和更新。
+- 游戏入口从 `riotmanifest.game` 导入。基础安装可独立解析、读取、比较、下载和更新。节点优选可另装 `edge`。3.0 移除了 `wad` 扩展和 `WADExtractor`，批量提取和 [BIN 路径回填](docs/diff.md#diff_wad_headers) 见仓库里的[双库调用示例](scripts/wad/)。
 - 用 `ManifestError.code` 和 `.stage` 判断失败，用进度回调显示传输和复用量。日志使用标准库 `logging`，默认静默。见[日志与排错](docs/diagnostics.md)。
 - 3.0 使用新的安装状态。旧记录无法授权跳过验证、移动或删除文件。首次迁移建议先运行 `SyncMode.VERIFY_ONLY`，了解缺口后选择同步范围。见[更新说明](docs/update.md)。
 

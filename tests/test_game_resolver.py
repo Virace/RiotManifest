@@ -8,6 +8,7 @@ from riotmanifest.game import (
     ConsistentGameManifestNotFoundError,
     LcuVersionUnavailableError,
     LeagueManifestResolver,
+    ManifestRef,
     RegionConfigNotFoundError,
     VersionDisplayMode,
     VersionInfo,
@@ -52,49 +53,31 @@ def test_load_game_data_for_non_default_region(monkeypatch):
     assert latest.url == "https://example.invalid/kr-1421.manifest"
 
 
-def test_build_game_extractor_requires_live_region(monkeypatch):
+def test_resolve_manifest_pair_requires_live_region(monkeypatch):
     monkeypatch.setattr("riotmanifest.game.metadata.http_get_json", lambda url: {})
 
     data = LeagueManifestResolver()
     with pytest.raises(RegionConfigNotFoundError, match="EUW"):
-        data.build_game_extractor("EUW")
+        data.resolve_manifest_pair("EUW")
 
 
-def test_build_game_extractor_uses_resolved_pair(monkeypatch):
-    captured = {}
-
-    class _DummyExtractor:
-        def __init__(self, manifest, **kwargs):
-            captured["manifest"] = manifest
-            captured["kwargs"] = kwargs
-
-    monkeypatch.setattr("riotmanifest.extractor.WADExtractor", _DummyExtractor)
-    monkeypatch.setattr(
-        LeagueManifestResolver,
-        "resolve_manifest_pair",
-        lambda self, region, match_mode=VersionMatchMode.IGNORE_REVISION: types.SimpleNamespace(
-            game=types.SimpleNamespace(
-                url="https://example.invalid/euw-live.manifest", manifest_id="71598DE0893FA296"
-            )
-        ),
-    )
-
-    data = LeagueManifestResolver()
-    extractor = data.build_game_extractor("EUW", cache_bytes=64)
-    assert isinstance(extractor, _DummyExtractor)
-    assert captured["manifest"] == "https://example.invalid/euw-live.manifest"
-    assert captured["kwargs"]["cache_bytes"] == 64
-    assert captured["kwargs"]["expected_id"] == 0x71598DE0893FA296
+def test_manifest_ref_pins_id_and_forwards_options(tmp_path):
+    path = tmp_path / "local.manifest"
+    manifest_id = 0x71598DE0893FA296
+    data, bundles = build_manifest({"sample": [b"data"]}, manifest_id=manifest_id)
+    path.write_bytes(data)
+    ref = ManifestRef("game", "EUW", "live", str(path), f"{manifest_id:016X}", None)
+    with (
+        ref.open(cache_bytes=0, range_source=lambda b, o, n: bundles[b][o : o + n]) as manifest,
+        manifest.open("sample") as source,
+    ):
+        assert source.read_at(0, 4) == b"data"
+        assert manifest.stats.cache_bytes == 0
+    with pytest.raises(ValueError, match="expected_id"):
+        ref.open(expected_id=1)
 
 
-def test_load_lcu_and_build_extractor(monkeypatch):
-    captured = {}
-
-    class _DummyExtractor:
-        def __init__(self, manifest, **kwargs):
-            captured["manifest"] = manifest
-            captured["kwargs"] = kwargs
-
+def test_load_lcu_and_get_manifest(monkeypatch):
     def _fake_http_get_json(url: str):
         assert "clientconfig.rpg.riotgames.com" in url
         return {
@@ -105,9 +88,7 @@ def test_load_lcu_and_build_extractor(monkeypatch):
                             {
                                 "id": "EUW",
                                 "patch_url": "https://example.invalid/lcu-euw.manifest",
-                                "metadata": {
-                                    "theme_manifest": "https://example.invalid/releases/14.4.1/theme/data"
-                                },
+                                "metadata": {"theme_manifest": "https://example.invalid/releases/14.4.1/theme/data"},
                             }
                         ]
                     }
@@ -116,17 +97,11 @@ def test_load_lcu_and_build_extractor(monkeypatch):
         }
 
     monkeypatch.setattr("riotmanifest.game.metadata.http_get_json", _fake_http_get_json)
-    monkeypatch.setattr("riotmanifest.extractor.WADExtractor", _DummyExtractor)
 
     data = LeagueManifestResolver()
     data.load_lcu_data()
     assert data.get_lcu_manifest("EUW").url == "https://example.invalid/lcu-euw.manifest"
     assert fetch_lcu_data()["live"]["EUW"]["version_hint"] == "14.4.1"
-
-    extractor = data.build_lcu_extractor("EUW", cache_bytes=1024)
-    assert isinstance(extractor, _DummyExtractor)
-    assert captured["manifest"] == "https://example.invalid/lcu-euw.manifest"
-    assert captured["kwargs"]["cache_bytes"] == 1024
 
 
 def test_resolve_manifest_pair_prefers_exact_build(monkeypatch):
@@ -603,13 +578,7 @@ def test_resolve_manifest_pair_strict_raises_without_exact_match(monkeypatch):
 
 
 def test_extract_windows_version_from_utf16_payload():
-    payload = (
-        b"prefix"
-        + "FileVersion".encode("utf-16le")
-        + b"\x00\x00"
-        + "16.5.751.1533".encode("utf-16le")
-        + b"suffix"
-    )
+    payload = b"prefix" + "FileVersion".encode("utf-16le") + b"\x00\x00" + "16.5.751.1533".encode("utf-16le") + b"suffix"
 
     assert LeagueManifestResolver()._lcu_version_resolver._extract_windows_version(payload) == "16.5.751.1533"
 
@@ -763,8 +732,6 @@ def test_resolve_manifest_pair_rejects_versionless_candidate(monkeypatch: pytest
             game_version_set="KR",
         ),
     )
-    monkeypatch.setattr(
-        resolver._lcu_version_resolver, "resolve", lambda url: _build_lcu_version_info("14.2.123.4501")
-    )
+    monkeypatch.setattr(resolver._lcu_version_resolver, "resolve", lambda url: _build_lcu_version_info("14.2.123.4501"))
     with pytest.raises(ConsistentGameManifestNotFoundError, match="14.2"):
         resolver.resolve_manifest_pair("KR")

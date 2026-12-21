@@ -55,6 +55,7 @@ Manifest(
 | `read_many(ranges)`、`await aread_many(ranges)` | 输入顺序的 `list[bytes]`，保留重叠和重复请求 |
 | `await prefetch(ranges)` | 低优先级填充共享缓存，返回 `None` |
 | `window(offset, length)` | 共享底层源的子流。子流偏移从 0 开始，关闭子流不影响父流 |
+| `version` | `(manifest_id, file_index, origin, size)`，起点相对完整文件。窗口、任一父源或清单关闭后取值抛出 `ManifestError`，阶段为 `read`，错误码为 `closed` |
 | `name`、`size`、`read`、`readinto`、`seek`、`tell`、`close` | 流的逻辑文件名、窗口大小与标准二进制文件操作 |
 | `m.stats` | `ReaderStats`，含 `requests`、`retries`、`logical_bytes`、`transferred_bytes`、`decoded_bytes`、`cache_bytes`、`cache_hits`、`shared_hits`。清单下载和批量下载另计 |
 
@@ -106,9 +107,11 @@ results = await sync_many([target], mode=SyncMode.VERIFY_ONLY)
 | --- | --- | --- |
 | `riotmanifest.diff` | `diff_manifests` 返回 `ManifestDiffReport`，含摘要、各状态条目和推测移动 | [文件差异](diff.md#diff_manifests) |
 | `riotmanifest.game` | `LeagueManifestResolver`、`LeagueManifestInspector`、`ManifestRef`、`VersionInfo`、`ResolvedManifestPair`、`ResolvedVersion`、`VersionMatchMode`、`VersionDisplayMode` | [区域和版本](game.md) |
-| `riotmanifest.extractor` | `WADExtractor`、`WADHeader`、`ExtractionResult`、`ExtractionFailure` | [按需提取](extractor.md)，需 `wad` |
-| `riotmanifest.diff` | `diff_wad_headers`、`resolve_wad_diff_paths`、`WADPathProvider`、`ManifestBinPathProvider` | [WAD 和 BIN](diff.md#diff_wad_headers)，需 `wad` |
 | `riotmanifest.edge` | `EdgeSelector.for_manifest(manifest)` 提供可注入的解析器 | [优选节点](edge.md)，需 `edge` |
+
+`ManifestRef.open(*, expected_id=None, **manifest_options) -> Manifest` 直接打开引用中的路径或 URL，沿用引用的清单 ID。调用方负责关闭返回的清单，见[按区域发现清单](game.md#按区域发现清单)。
+
+`diff_manifests` 的结果只包含文件差异，不持有打开的清单。要读取 WAD 条目或回填 BIN 路径，参见[调用方示例](extractor.md)。
 
 ## 错误
 

@@ -27,7 +27,6 @@ updates:
         applies-to: version-updates
         patterns:
           - "dnspython"
-          - "league-tools"
         update-types:
           - "minor"
           - "patch"

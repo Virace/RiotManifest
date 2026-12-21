@@ -3,22 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from league_tools.formats import WAD
-from league_tools.formats.wad.builder import WADBuilder
+from league_tools import WAD, WADBuilder
 from rman_sample import build_manifest
+from wad.path_providers import ManifestBinPathProvider
+from wad.report import WADHeaderDiffReport, diff_wad_headers
+from wad.resolve import resolve_wad_diff_paths
 
-from riotmanifest.diff import (
-    ManifestBinPathProvider,
-    WADHeaderDiffReport,
-    diff_wad_headers,
-    resolve_wad_diff_paths,
-)
 from riotmanifest.errors import ManifestError
-from riotmanifest.extractor import WADExtractor
 from riotmanifest.manifest import Manifest
 
 WAD_PATH = "DATA/FINAL/Champions/Aatrox.zh_CN.wad.client"
@@ -69,14 +64,17 @@ def _manifest(version: int, unique: str) -> Manifest:
 
 
 @pytest.fixture
-def report(monkeypatch: pytest.MonkeyPatch) -> Iterator[WADHeaderDiffReport]:
-    monkeypatch.setattr("league_tools.formats.BIN", _FakeBIN)
+def sources(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Manifest, Manifest, WADHeaderDiffReport]]:
+    monkeypatch.setattr("wad.resolve.BIN", _FakeBIN)
     with _manifest(1, "old.bnk") as old, _manifest(2, "new.bnk") as new:
-        yield diff_wad_headers(old, new, target_wad_files=[WAD_PATH], include_unchanged=True)
+        yield old, new, diff_wad_headers(old, new, target_wad_files=[WAD_PATH], include_unchanged=True)
 
 
-def test_resolve_wad_diff_paths_backfills_section_path_from_bin(report: WADHeaderDiffReport) -> None:
-    resolved = resolve_wad_diff_paths(report, path_provider=ManifestBinPathProvider(max_skin_id=0))
+def test_resolve_wad_diff_paths_backfills_section_path_from_bin(sources) -> None:
+    old, new, report = sources
+    resolved = resolve_wad_diff_paths(
+        report, old_manifest=old, new_manifest=new, path_provider=ManifestBinPathProvider(max_skin_id=0)
+    )
     assert isinstance(resolved, WADHeaderDiffReport)
     assert resolved.summary == report.summary
     assert not resolved.files[0].failures
@@ -86,36 +84,36 @@ def test_resolve_wad_diff_paths_backfills_section_path_from_bin(report: WADHeade
     assert after[WAD.get_hash(FOCUS)].path == FOCUS
     assert after[WAD.get_hash("old.bnk")].path is None
     assert after[WAD.get_hash("new.bnk")].path is None
-    entry = resolved.manifest_report.changed[0]
-    assert entry.path == WAD_PATH
-    assert entry.section_diffs is not None
-    sections = {section.path_hash: section for section in entry.section_diffs}
-    assert sections[WAD.get_hash(FOCUS)].path == FOCUS
+    entry = resolved.manifest_dict()["changed"][0]
+    assert entry["path"] == WAD_PATH
+    assert "section_diffs" not in resolved.manifest_report.to_dict()["changed"][0]
+    sections = {section["path_hash"]: section for section in entry["section_diffs"]}
+    assert sections[WAD.get_hash(FOCUS)]["path"] == FOCUS
 
 
-def test_resolve_wad_diff_paths_requires_manifest_context(report: WADHeaderDiffReport) -> None:
-    detached = replace(report, manifest_report=replace(report.manifest_report))
-    with pytest.raises(ValueError, match="Manifest 上下文"):
-        resolve_wad_diff_paths(detached, path_provider=ManifestBinPathProvider())
+def test_resolve_wad_diff_paths_requires_explicit_manifests(sources) -> None:
+    _, _, report = sources
+    with pytest.raises(TypeError, match="old_manifest"):
+        resolve_wad_diff_paths(report, path_provider=ManifestBinPathProvider())
 
 
-def test_report_rejects_cross_version_inputs_before_any_reads(report: WADHeaderDiffReport) -> None:
+def test_report_rejects_cross_version_inputs_before_any_reads(sources) -> None:
+    _, _, report = sources
     with _manifest(1, "old.bnk") as old, _manifest(3, "wrong.bnk") as other:
         with pytest.raises(ManifestError, match="version_mismatch") as raised:
-            diff_wad_headers(old, other, manifest_report=report.manifest_report, target_wad_files=[WAD_PATH])
+            report.check_sources(old, other)
         assert (raised.value.expected, raised.value.actual) == (2, 3)
         with pytest.raises(ManifestError, match="version_mismatch"):
-            resolve_wad_diff_paths(
-                report, path_provider=ManifestBinPathProvider(), old_manifest=old, new_manifest=other
-            )
+            resolve_wad_diff_paths(report, path_provider=ManifestBinPathProvider(), old_manifest=old, new_manifest=other)
         assert old.stats.requests == other.stats.requests == 0
         assert not old.closed and not other.closed
 
 
 @pytest.mark.parametrize("cleanup", [True, False])
 def test_resolve_wad_diff_paths_download_root_wad_mode_uses_local_wad(
-    report: WADHeaderDiffReport, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cleanup: bool
+    sources, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cleanup: bool
 ) -> None:
+    old, new, report = sources
     downloaded = []
     download = Manifest.download
 
@@ -127,10 +125,12 @@ def test_resolve_wad_diff_paths_download_root_wad_mode_uses_local_wad(
         pytest.fail("已经下载到本地的根包不应再从远端读取")
 
     monkeypatch.setattr(Manifest, "download", record_download)
-    monkeypatch.setattr(WADExtractor, "open_wad", unexpected_range_read)
+    monkeypatch.setattr("wad.resolve.open_wad", unexpected_range_read)
     cache_root = tmp_path / "cache"
     resolved = resolve_wad_diff_paths(
         report,
+        old_manifest=old,
+        new_manifest=new,
         path_provider=ManifestBinPathProvider(max_skin_id=0),
         bin_data_source_mode="download_root_wad",
         root_wad_download_dir=cache_root,
@@ -140,6 +140,37 @@ def test_resolve_wad_diff_paths_download_root_wad_mode_uses_local_wad(
     assert entries[WAD.get_hash(FOCUS)].path == FOCUS
     assert downloaded == [(1, (ROOT_WAD,)), (2, (ROOT_WAD,))]
     assert len(list(cache_root.rglob("*.wad.client"))) == (0 if cleanup else 2)
+
+
+@pytest.mark.parametrize("ambiguous", [True, False])
+def test_root_failures_do_not_discard_other_version(sources, tmp_path, ambiguous):
+    _, new, report = sources
+    files = {ROOT_WAD: [WADBuilder().add(SKIN, b"BIN_BYTES").to_bytes()]}
+    if ambiguous:
+        files[ROOT_WAD.lower()] = [b"other"]
+    raw, _ = build_manifest(files, manifest_id=report.old_manifest_id)
+
+    requests = []
+
+    def unavailable(*args):
+        requests.append(args)
+        raise TimeoutError
+
+    with Manifest(raw, range_source=unavailable, max_retries=0) as old:
+        resolved = resolve_wad_diff_paths(
+            report,
+            old_manifest=old,
+            new_manifest=new,
+            path_provider=ManifestBinPathProvider(max_skin_id=0),
+            bin_data_source_mode="download_root_wad",
+            root_wad_download_dir=tmp_path,
+        )
+        assert len(requests) == (0 if ambiguous else 1)
+    (failure,) = resolved.files[0].failures
+    assert failure.context["manifest_id"] == report.old_manifest_id
+    assert failure.code == ("ambiguous_wad" if ambiguous else "timeout")
+    assert failure.retryable == (not ambiguous)
+    assert any(section.path == FOCUS for section in resolved.files[0].section_diffs)
 
 
 def test_manifest_bin_path_provider_builds_bin_seed_paths_and_cache():

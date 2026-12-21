@@ -28,6 +28,7 @@ with Manifest(url) as manifest:
 - `read_at(offset, length)` 返回 `[offset, offset + length)` 内的原始文件字节。`read_many(ranges)` 先检查整组输入，然后按请求顺序返回 `list[bytes]`，包括重复项和空段。合法的文件尾空读返回 `b""`。负数、超过无符号 64 位、加法溢出或越界均在发出请求前失败。
 - `read_at` 和 `read_many` 保持普通流游标不变。需要可定位流时直接使用 `read`、`readinto`、`seek`、`tell`，也可套用 `io.BufferedReader`。普通 `read(n)` 最多返回到文件尾，`read()` 会读取剩余全部字节。并发读取推荐用精确区间接口。
 - `stream.window(offset, length)` 创建借用窗口，所有偏移相对窗口起点，`size` 为窗口长度，`name` 保留原文件的逻辑路径。关闭子窗口不影响父窗口，关闭父窗口或清单会使其下所有窗口失效。
+- 上层读取器可保存 `stream.version`，在命中缓存时再次取值核对。它由清单 ID、文件索引、在完整文件中的起点和窗口长度组成，移动游标不影响结果。取值不读正文，源失效后抛出 `read/closed`。`manifest.version` 只表示 RMAN 格式版本。
 
 ```python
 import io

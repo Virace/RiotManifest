@@ -1,4 +1,4 @@
-"""RiotManifest 的解析、文件与下载入口。游戏格式和联网编排按需加载."""
+"""RiotManifest 的解析、文件与下载入口。文件比较与批量下载按需加载."""
 
 from __future__ import annotations
 

@@ -78,6 +78,19 @@ class FileSource(io.RawIOBase):
         return self._size
 
     @property
+    def version(self) -> tuple[int, int, int, int]:
+        """供借用方在使用缓存前核对文件区间，无需读取正文.
+
+        Returns:
+            清单 ID、文件索引、相对完整文件的起点和窗口长度。
+
+        Raises:
+            ManifestError: 本窗口、任一父窗口或清单已关闭。
+        """
+        self._check()
+        return self._reader._manifest_id, self._file.index, self._origin, self._size
+
+    @property
     def closed(self) -> bool:
         """检查窗口自身、上层源和清单的生命周期.
 

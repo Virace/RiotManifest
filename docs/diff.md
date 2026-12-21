@@ -1,6 +1,6 @@
 # Manifest 与 WAD 差异分析
 
-用 `diff_manifests` 在本地对比两份清单。需要进一步解释 WAD 内部的变化时，再获取目标 WAD 的目录，用 BIN 提供的路径补全条目。后两步需安装可选的 `wad` 依赖。
+用 `diff_manifests` 在本地对比两份清单。需要进一步解释 WAD 内部的变化时，再获取目标 WAD 的目录，用 BIN 提供的路径补全条目。后两步由[独立调用示例](extractor.md)组合两个 3.0 包完成。
 
 ## `diff_manifests`
 
@@ -35,21 +35,21 @@ Python 负责选择路径和组织报告。一次提交两侧文件行号，Rust
 
 16.3 与 16.4 使用不同的分片算法。默认 `loose` 跳过跨算法 ID 比较，仍比较其他属性并在 `summary.warnings` 标明跳过的数量。这种情况下未报告修改也不能证明正文相等。`strict` 将算法变更计入修改。缺少可验证的算法会抛出结构化错误。需要确定本地内容能否复用时，直接用目标版本执行[逐片验证](update.md)。
 
-报告 `ManifestDiffReport` 提供 `summary`、`added`、`removed`、`changed`、`unchanged` 和 `moved`。计数反映实际保留的条目，完整未变数量可由 `total_common - changed_count` 计算。推测移动的路径仍计入新增和删除。后续 WAD 分析可直接复用报告关联的两份清单，建议在同一组 `with` 内完成。报告的 JSON 仅包含结果。
+报告 `ManifestDiffReport` 提供 `summary`、`added`、`removed`、`changed`、`unchanged` 和 `moved`。计数反映实际保留的条目，完整未变数量可由 `total_common - changed_count` 计算。推测移动的路径仍计入新增和删除。报告只保存文件差异，不持有清单，条目没有 `section_diffs`。传入路径、URL 或字节时，函数负责关闭内部新建的清单。传入已打开的 `Manifest` 时，调用方负责关闭，可以继续复用分片缓存。
 
 ## `diff_wad_headers`
 
-在仓库根目录执行 `uv sync --locked --extra wad` 后，可以按需读取新旧 WAD 的目录。文件级 `diff_manifests` 无需这个可选依赖。
+从这里开始使用仓库内的 [scripts/wad](../scripts/wad/) 示例。只需比较两个 WAD 目录时，用 league-tools 的 `old_snapshot.diff(new_snapshot, paths=...)` 即可。
 
-显式传入 `target_wad_files` 选择目标，空列表会触发 `ValueError`。传入 `manifest_report` 可复用文件差异报告携带的清单，调用方应在完成目录和 BIN 分析后再关闭它们。只关心少量包内路径时，可用 `inner_paths` 缩小比较范围。
+显式传入 `target_wad_files` 选择目标，空列表会触发 `ValueError`。调用方在同一组 `with` 内传入已打开的旧、新清单。回填前核对清单 ID 和顺序，不匹配时在读取 Bundle 前报 `version_mismatch`。只关心少量包内路径时，可用 `inner_paths` 缩小比较范围。
 
 返回的 `WADHeaderDiffReport` 包含以下信息。
 
 - `summary` 汇总各状态 WAD 数量和告警。
 - `files` 为 `WADFileDiffEntry` 元组，记录 `wad_path`、`status`、`section_diffs`、`missing_focused_paths`、`warning` 和 `failures`。
-- `manifest_report` 是附加了 section 信息的 `ManifestDiffReport`。
+- `manifest_report` 保存独立的文件差异。只有组合报告的 `manifest_dict()` 或完整 JSON 才给文件附加 `section_diffs`。组合报告用 16 位十六进制串导出 `old_manifest_id` 和 `new_manifest_id`。
 
-每条 `WADSectionDiffEntry` 按 `path_hash` 分组，保留该哈希下的全部 `old_sections` 与 `new_sections`。签名包含条目大小、压缩大小、类型、子块数、重复标记及目录提供的 `checksum`。只有存储偏移变化时不判定 section 内容变化。无法读取目录时，WAD 状态为 `error`，检查 `failures` 可定位读取阶段和错误码。
+每条 `WADSectionDiffEntry` 按 `path_hash` 分组，保留该哈希下的全部 `old_sections` 与 `new_sections`。签名包含条目大小、压缩大小、类型、子块数、重复标记及目录提供的 `checksum`。按多重集合比较，不受存储位置和排列顺序影响，保留两侧原序。目录签名一致不能证明正文相同。无法读取目录时，WAD 状态为 `error`，检查 `failures` 可定位读取阶段和错误码。
 
 ## `resolve_wad_diff_paths`
 
@@ -57,8 +57,8 @@ Python 负责选择路径和组织报告。一次提交两侧文件行号，Rust
 
 ### BIN 数据来源模式（`bin_data_source_mode`）
 
-- `extractor`（默认）通过 [WADExtractor](./extractor.md) 从固定清单按需读取 BIN，不写入 WAD。
-- `download_root_wad` 通过 `Manifest.download` 下载完整根包到 `root_wad_download_dir`，默认路径为 `./.cache/wad_root_wad_bin_resolution`。默认清理本次新建的临时目录。指定 `cleanup_downloaded_root_wads=False` 可在各自独立的 `run-*` 目录内保留 `old`、`new` 两份数据。地图包默认仍按需读取，传 `download_map_root_wads=True` 才会整包下载。在异步应用中可用 `await asyncio.to_thread(resolve_wad_diff_paths, ...)` 调用同步接口。
+- `extractor`（默认）通过 [WAD.from_source](./extractor.md) 从固定清单按需读取 BIN，不写入 WAD。
+- `download_root_wad` 通过 `Manifest.download` 下载完整根包到 `root_wad_download_dir`，默认路径为 `.temp/wad-diff/roots`。默认清理本次新建的临时目录。指定 `cleanup_downloaded_root_wads=False` 可在各自独立的 `run-*` 目录内保留 `old`、`new` 两份数据。地图包默认仍按需读取，传 `download_map_root_wads=True` 才会整包下载。在异步应用中可用 `await asyncio.to_thread(resolve_wad_diff_paths, ...)` 调用同步接口。
 
 ### 路径提供器
 
@@ -76,14 +76,13 @@ Python 负责选择路径和组织报告。一次提交两侧文件行号，Rust
 
 ## WAD 内部差异与路径回填
 
+在 `scripts/` 下运行此示例，或按[测试说明](TESTING.md#版本与包内路径)调用现有脚本。示例会访问 CDN。
+
 ```python
 from riotmanifest import Manifest
-from riotmanifest.diff import (
-    ManifestBinPathProvider,
-    diff_manifests,
-    diff_wad_headers,
-    resolve_wad_diff_paths,
-)
+from wad.path_providers import ManifestBinPathProvider
+from wad.report import diff_wad_headers
+from wad.resolve import resolve_wad_diff_paths
 
 base = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/"
 targets = ["DATA/FINAL/Champions/Akshan.zh_CN.wad.client"]
@@ -92,9 +91,8 @@ with (
     Manifest(base + "BA80B75282F55531.manifest", expected_id=0xBA80B75282F55531) as new,
     ManifestBinPathProvider(max_skin_id=0) as provider,
 ):
-    manifest_report = diff_manifests(old, new, target_files=targets)
-    wad_report = diff_wad_headers(manifest_report=manifest_report, target_wad_files=targets)
-    resolved_report = resolve_wad_diff_paths(wad_report, path_provider=provider)
+    wad_report = diff_wad_headers(old, new, target_wad_files=targets)
+    resolved_report = resolve_wad_diff_paths(wad_report, old_manifest=old, new_manifest=new, path_provider=provider)
     for item in resolved_report.files:
         for section in item.section_diffs:
             print(section.status, section.path or section.path_hash)
@@ -110,7 +108,7 @@ with (
 
 ```python
 # ManifestDiffReport：折叠 old_*/new_* 相同的字段
-manifest_report.dump_pretty_json(".temp/wad-diff/manifest.json", collapse_equal_pairs=True)
+resolved_report.manifest_report.dump_pretty_json(".temp/wad-diff/manifest.json", collapse_equal_pairs=True)
 
 # WADHeaderDiffReport：可控制内嵌 manifest_report 的输出粒度（"full" / "summary" / "none"）
 resolved_report.dump_pretty_json(

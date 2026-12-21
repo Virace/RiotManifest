@@ -2,6 +2,8 @@
 
 从项目根目录执行。Python 包使用 Maturin 和 PyO3，开发环境需要 CPython 3.10+、uv、Rust stable 和平台 C/C++ 构建工具。使用 Web 时另需 Node.js 24、npm 和 `wasm32-unknown-unknown`。运行网络样本前先看数据量与输出路径。
 
+与 league-tools 联合开发时，每次开始或恢复工作先按[开发入口](../AGENTS.md#开发入口)核对两个工作树和共同约定。检查[文件区间源](reader.md)的变化时，从 `Manifest.open()` 接到 `WAD.from_source()`，核实实际加载的两份原生扩展。下方的 `--all-extras` 仅启用 `edge`。两个开发版的[组合验证](#双库离线验证)单独运行。
+
 ## 日常离线检查
 
 ```sh
@@ -44,11 +46,21 @@ uv run --locked --all-extras python scripts/native_notices.py --check
 $version = uv version --short
 $wheel = (Get-Item -Path "dist/riotmanifest-$version-cp310-abi3-win_amd64.whl").FullName
 uv run --isolated --no-project --python 3.10 --with $wheel python -I .github/scripts/check_wheel.py $version
-uv run --isolated --no-project --python 3.12 --with "${wheel}[wad]" python -I .github/scripts/check_wheel.py $version --extra wad
 uv run --isolated --no-project --python 3.12 --with "${wheel}[edge]" python -I .github/scripts/check_wheel.py $version --extra edge
 ```
 
 检查版本、ABI 标签、原生模块、类型声明、许可证和第三方声明、依赖隔离及截断清单的错误字段。CI 在独立环境安装 wheel 后运行 pytest。发布工作流另行校验标签与 main 的关系，并为 Windows、Linux 和 macOS 构建 wheel。开发快照不能触发正式发布。
+
+## 双库离线验证
+
+仅联调时需要两份开发包。先各自在本仓构建对应平台的 wheel，下面接续上面的 PowerShell 变量。显式设置测试辅助模块和脚本路径，不把任一仓库的 `src` 放到搜索路径上。
+
+```powershell
+$lt = (Get-Item -LiteralPath "../league-tools/dist/league_tools-3.0.0.dev0-cp310-abi3-win_amd64.whl").FullName
+uv run --isolated --locked --only-group dev --python 3.10 --with $wheel --with $lt python -I -m pytest -q -o 'pythonpath=tests scripts' scripts/wad/tests
+```
+
+切换到 3.15 时替换 `--python` 的值。组合测试用内存中的 RMAN、WAD 和本地输出目录，验证条目读取、来源失效、目录比较、显式传入两份清单、BIN 回填和落盘保护。开发中也可执行 `uv run --isolated --locked --with ../league-tools python -I -m pytest -q -o "pythonpath=tests scripts" scripts/wad/tests`。
 
 ## 固定的真实 RMAN
 
@@ -71,10 +83,10 @@ Python 也可用 `--samples <目录>` 仅读本地清单。附加 `--bundles <�
 需要连同当前版本配对和 WAD 提取一起验证时，使用下面的命令。
 
 ```sh
-uv run --locked --all-extras python scripts/check_manifest_samples.py --online --game
+uv run --isolated --locked --with ../league-tools python scripts/check_manifest_samples.py --online --game
 ```
 
-`--game` 先查询 EUW 的实时 LCU / GAME 配对，输出版本和清单地址。随后复用固定的 GAME 16.4 样本，按需提取 Annie 的 `skin0.bin` 到 `skin100.bin`。允许部分编号不存在，至少要有 3 个非空结果，失败项按错误码汇总。这一步需要 `wad` 依赖，实时清单和皮肤读取流量另计。传入 `--samples` 只复用固定清单，实时配对仍需联网。
+`--game` 先查询 EUW 的实时 LCU / GAME 配对，输出版本和清单地址。随后复用固定的 GAME 16.4 样本，按需提取 Annie 的 `skin0.bin` 到 `skin100.bin`。允许部分编号不存在，至少要有 3 个非空结果，失败项按错误码汇总。这一步需要同级 league-tools 3.0 开发版，实时清单和皮肤读取流量另计。传入 `--samples` 只复用固定清单，实时配对仍需联网。
 
 Python 对照 2.10.7 的全部物理记录和每个文件的引用顺序。分片摘要按小端 `<QQQII` 编码 Bundle ID、Chunk ID、压缩偏移、压缩长度和展开长度。文件摘要按完整路径排序，保留长度、语言、链接、引用数及每个文件的有序分片摘要。真实区间的字节来自独立解压。缺省和显式参数的差异另用 `tests/rman_sample.py` 构造不同算法的参数表验证。不要从待验实现重新生成预期值。
 
@@ -115,7 +127,7 @@ RIOT_TRANSPORT_BENCH_RUN=1 RIOT_TRANSPORT_MODE=both RIOT_TRANSPORT_ROUNDS=2 RIOT
 [版本检查示例](game.md#检查已有清单)给出 16.5 的固定 EUW1 Windows LCU / GAME 清单。核对 BIN 回填时，可指定单个 Akshan 中文 WAD。
 
 ```sh
-uv run --locked --all-extras python scripts/test_wad_diff_with_bin_report.py --target-wad DATA/FINAL/Champions/Akshan.zh_CN.wad.client --max-skin-id 0
+uv run --isolated --locked --with ../league-tools python scripts/test_wad_diff_with_bin_report.py --target-wad DATA/FINAL/Champions/Akshan.zh_CN.wad.client --max-skin-id 0
 ```
 
 默认从 CDN 获取 GAME 16.3 和 16.4 清单，按需读取条目，向 `.temp/wad-diff/` 写入 `manifest.json`、`wad.json` 和 `timing.json`。已有本地清单时用 `--old-manifest` 和 `--new-manifest` 指定路径。选择 `download_root_wad` 会下载完整根包，流量和磁盘需求见[差异分析](diff.md)。

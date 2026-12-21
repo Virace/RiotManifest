@@ -73,12 +73,11 @@ def _check_range(manifest: Manifest, sample: dict[str, Any]) -> None:
 
 def _check_annie(manifest: Manifest) -> None:
     """在固定 GAME 16.4 中按需提取皮肤，允许部分编号不存在."""
-    from riotmanifest.extractor import WADExtractor
+    from wad.extract import extract_files
 
     wad = "DATA/FINAL/Champions/Annie.wad.client"
     paths = [f"data/characters/Annie/skins/skin{index}.bin" for index in range(101)]
-    with WADExtractor(manifest) as extractor:
-        result = extractor.extract_files({wad: paths})
+    result = extract_files(manifest, {wad: paths})
     success = sum(1 for data in result.files.get(wad, {}).values() if data)
     failures = Counter(failure.code for failure in result.failures)
     print(f"{wad}  非空 {success}/{len(paths)}  失败原因 {dict(failures)}", flush=True)
@@ -87,7 +86,16 @@ def _check_annie(manifest: Manifest) -> None:
 
 
 def _check_current_pair() -> None:
-    """从当前 EUW 发布窗口解析一对清单，版本随上游变化."""
+    """先核实提取示例可用，再从 EUW 发布窗口解析一对清单."""
+    try:
+        from league_tools import WAD
+    except ModuleNotFoundError as exc:
+        if exc.name != "league_tools":
+            raise
+        raise RuntimeError("--game 需要 league-tools 3.0，请参照 docs/TESTING.md 配置双库环境") from None
+    if not hasattr(WAD, "from_source"):
+        raise RuntimeError("--game 需要支持 WAD.from_source 的 league-tools 3.0")
+
     from riotmanifest.game import LeagueManifestResolver
 
     pair = LeagueManifestResolver().resolve_manifest_pair("EUW")
@@ -101,7 +109,7 @@ def main() -> None:
     parser.add_argument("--samples", type=Path, help="已有的 <ID>.manifest 文件目录")
     parser.add_argument("--bundles", type=Path, help="离线 Bundle 目录，提供后同时核对区间")
     parser.add_argument("--online", action="store_true", help="允许从 CDN 读取未指定本地来源的清单或区间")
-    parser.add_argument("--game", action="store_true", help="另查当前 EUW 版本并提取 Annie 皮肤，需 --online 和 wad 依赖")
+    parser.add_argument("--game", action="store_true", help="另查当前 EUW 版本并提取 Annie 皮肤，需 --online 和 league-tools 3.0")
     args = parser.parse_args()
     if args.game and not args.online:
         parser.error("--game 会查询实时版本，请同时指定 --online")

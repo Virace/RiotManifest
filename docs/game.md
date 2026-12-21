@@ -20,7 +20,17 @@ print(pair.version.with_display_mode(VersionDisplayMode.LCU))
 
 传入 `EUW`、`KR`、`BR` 或 `PBE` 等主区域名即可。区域别名由 Riot `clientconfig` 提供，常见的 `EUW1`、`BR1`、`PBE1` 也能映射到对应主区域。`available_regions()` 首次使用时加载配置。调用 `load_lcu_data()` 会刷新映射并清空旧的 GAME 候选缓存。
 
-只需要 LCU 地址时，调用 `resolver.get_lcu_manifest("EUW")`。返回的 `ManifestRef.url` 可传给 `Manifest`，此时还没有读取精确版本，`version` 为空。`resolver.list_game_candidates("EUW")` 可以查看 Sieve 当前发布窗口内的候选。需要固定一轮读取使用的版本时，复用 `pair.lcu.url` 和 `pair.game.url`。
+只需要 LCU 地址时，调用 `resolver.get_lcu_manifest("EUW")`。此时还没有读取精确版本，返回的 `ManifestRef.version` 为空。`resolver.list_game_candidates("EUW")` 可以查看 Sieve 当前发布窗口内的候选。
+
+配对后直接调用 `pair.lcu.open()` 或 `pair.game.open()`。每次打开都会创建一份清单，无需重新查询区域或配对。要让多次读取共享分片缓存，可以在同一个 `with` 中打开多个文件。
+
+```python
+with pair.game.open(cache_bytes=64 << 20) as manifest:
+    with manifest.open("DATA/FINAL/Champions/Yasuo.wad.client") as source:
+        print(source.size, source.read_at(0, 4))
+```
+
+`ManifestRef.open()` 按引用保存的 16 位十六进制 ID 校验 RMAN 头。即使本地文件使用自定义名称，检查后原路径换成另一份清单也会报 `open/version_mismatch`。引用没有完整 ID 时可用 `expected_id` 补充；与已有 ID 冲突会抛出 `ValueError`。其余读取选项与 [Manifest](API.md) 相同。应用可把文件源直接交给 [league-tools 读取 WAD](extractor.md)。
 
 浏览器跨域读取 GAME 的 Sieve 接口会被 CORS 拦截。网页可以[直接填写清单 ID](web.md#从原始清单开始)，也可以由 Node.js 或 Python 后端查询后提供 `pair.game.manifest_id` 对应的十六进制字符串。详见 [Web 版本查询限制](web.md#在网页中发现-game-版本)。
 
@@ -85,19 +95,6 @@ print(pair.lcu.version.exe_version, pair.game.version.metadata_version)
 - `ManifestInspectionError` 表示清单同时具有两类特征、传入了错误的配对组合或内容元数据损坏。
 
 读取清单或 Bundle 时发生的 `ManifestError` 保留 `code`、`stage`、`retryable` 与 `context`，可以直接检查这些字段。
-
-## 从区域打开 WAD
-
-执行 `uv sync --locked --extra wad` 后，可直接打开配对结果中的 GAME 或 LCU 清单。两个方法各自拥有打开的清单，退出上下文时释放。需要共享已有清单和区间缓存时见 [WAD 按需提取](./extractor.md)。
-
-```python
-from riotmanifest.game import LeagueManifestResolver
-
-resolver = LeagueManifestResolver()
-with resolver.build_game_extractor("EUW", cache_bytes=64 << 20) as extractor:
-    header = extractor.get_wad_header("DATA/FINAL/Champions/Yasuo.wad.client")
-    print(header.version, len(header.files))
-```
 
 ## 从 2.x 迁移
 

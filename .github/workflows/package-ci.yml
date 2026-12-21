@@ -56,10 +56,8 @@ jobs:
           wheel="$1"
           uv run --isolated --no-project --python 3.10 --with "$wheel" \
             python -I .github/scripts/check_wheel.py "$version"
-          for extra in edge wad; do
-            uv run --isolated --no-project --with "${wheel}[$extra]" \
-              python -I .github/scripts/check_wheel.py "$version" --extra "$extra"
-          done
+          uv run --isolated --no-project --with "${wheel}[edge]" \
+            python -I .github/scripts/check_wheel.py "$version" --extra edge
 
       - name: Run Python tests against the installed wheel
         run: |

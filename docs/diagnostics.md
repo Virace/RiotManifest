@@ -25,7 +25,7 @@ except ManifestError as error:
 | 还原 | `decompression_failed`、`size_mismatch`、`hash_mismatch` | `stage`、Bundle ID、Chunk ID、算法、期望与实际值 |
 | 提交 | `target_changed`、`staging_changed`、`state_changed` | 任务执行期间是否有其他程序修改文件、临时文件或安装状态 |
 
-批量下载捕获 `DownloadBatchError` 后逐项检查 `failures` 中的 `paths`、`job_index` 和 `error`。更新还应检查 `UpdateResult.failed` 与 `cleanup_failures`。WAD 批量提取的 `ExtractionResult.failures` 保留每个条目的失败原因。
+批量下载捕获 `DownloadBatchError` 后逐项检查 `failures` 中的 `paths`、`job_index` 和 `error`。更新还应检查 `UpdateResult.failed` 与 `cleanup_failures`。[WAD 批量提取示例](extractor.md)中的  `ExtractionResult.failures` 保留每个条目的失败原因。
 
 ## 只跟踪一个组件
 

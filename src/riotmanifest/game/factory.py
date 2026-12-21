@@ -1,4 +1,4 @@
-"""LCU/GAME 元数据加载与提取器构造."""
+"""LCU/GAME 元数据加载、版本配对与清单引用."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import plistlib
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from xml.parsers.expat import ExpatError
 
 from riotmanifest.diagnostics import emit, operation_id
@@ -19,9 +19,6 @@ from riotmanifest.game.metadata import (
     version_key,
 )
 from riotmanifest.manifest import Manifest
-
-if TYPE_CHECKING:
-    from riotmanifest.extractor import WADExtractor
 
 LCU_EXE_PATH = "LeagueClient.exe"
 LCU_MACOS_INFO_PLIST_PATH = "Contents/LoL/LeagueClient.app/Contents/Info.plist"
@@ -84,6 +81,27 @@ class ManifestRef:
     url: str = field(repr=False)
     manifest_id: str
     version: VersionInfo | None
+
+    def open(self, *, expected_id: int | None = None, **manifest_options: Any) -> Manifest:
+        """直接打开此引用指向的清单，不重新查询版本或配对.
+
+        Args:
+            expected_id: 引用没有完整标识时可补充预期 ID，不能覆盖已有标识。
+            **manifest_options: 传给 Manifest 的读取选项，例如 range_source 和 cache_bytes。
+
+        Returns:
+            由调用方负责关闭的新清单。
+
+        Raises:
+            ValueError: 指定的预期 ID 与引用冲突或读取参数无效。
+            ManifestError: 清单不可读取、损坏或与预期 ID 不符。
+        """
+        pinned = expected_manifest_id(self.manifest_id)
+        if expected_id is None:
+            expected_id = pinned
+        elif pinned is not None and expected_id != pinned:
+            raise ValueError("expected_id 与清单引用的标识不一致")
+        return Manifest(self.url, expected_id=expected_id, **manifest_options)
 
 
 @dataclass(frozen=True)
@@ -321,9 +339,7 @@ class _LcuVersionResolver:
                     end = start
                 else:
                     return _build_lcu_version_info(version)
-        raise LcuVersionUnavailableError(
-            f"清单 {manifest.manifest_id:016X} 的 {name} 缺少 FileVersion/ProductVersion"
-        )
+        raise LcuVersionUnavailableError(f"清单 {manifest.manifest_id:016X} 的 {name} 缺少 FileVersion/ProductVersion")
 
     @staticmethod
     def _extract_windows_version(payload: bytes) -> str:
@@ -607,8 +623,7 @@ class LeagueManifestResolver:
 
         if match_mode is VersionMatchMode.STRICT:
             raise ConsistentGameManifestNotFoundError(
-                f"区域 {resolved_region} 未找到与 LCU build "
-                f"{lcu_version.normalized_build} 完全一致的 GAME manifest"
+                f"区域 {resolved_region} 未找到与 LCU build {lcu_version.normalized_build} 完全一致的 GAME manifest"
             )
 
         patch_matches = [
@@ -633,9 +648,7 @@ class LeagueManifestResolver:
                 lcu=lcu_manifest,
                 game=selected,
                 match_mode=match_mode,
-                is_exact_match=bool(
-                    selected.version and selected.version.normalized_build == lcu_version.normalized_build
-                ),
+                is_exact_match=bool(selected.version and selected.version.normalized_build == lcu_version.normalized_build),
                 match_reason="patch_latest_fallback",
                 candidate_count=len(candidates),
             )
@@ -668,9 +681,7 @@ class LeagueManifestResolver:
             lcu=lcu_manifest,
             game=selected,
             match_mode=match_mode,
-            is_exact_match=bool(
-                selected.version and selected.version.normalized_build == lcu_version.normalized_build
-            ),
+            is_exact_match=bool(selected.version and selected.version.normalized_build == lcu_version.normalized_build),
             match_reason="ignore_revision_fallback",
             candidate_count=len(candidates),
         )
@@ -701,61 +712,6 @@ class LeagueManifestResolver:
             version_display_mode=display_mode,
         )
         return pair.version
-
-    def build_lcu_extractor(
-        self,
-        region: str = "EUW",
-        **manifest_options: Any,
-    ) -> WADExtractor:
-        """打开指定区域的 LCU 清单供 WAD 读取.
-
-        Args:
-            region: 区域名或平台别名。
-            **manifest_options: 传给 Manifest 的读取选项，例如 cache_bytes。
-
-        Returns:
-            拥有清单的提取器，退出上下文时关闭清单。
-
-        Raises:
-            ModuleNotFoundError: 缺少可选 WAD 依赖。
-            RegionConfigNotFoundError: 未找到区域。
-        """
-        from riotmanifest.extractor import WADExtractor
-        from riotmanifest.extractor.wad_extractor import require_wad
-
-        require_wad()
-        ref = self.get_lcu_manifest(region)
-        manifest_options.setdefault("expected_id", expected_manifest_id(ref.manifest_id))
-        return WADExtractor(ref.url, **manifest_options)
-
-    def build_game_extractor(
-        self,
-        region: str = "EUW",
-        *,
-        match_mode: VersionMatchMode = VersionMatchMode.IGNORE_REVISION,
-        **manifest_options: Any,
-    ) -> WADExtractor:
-        """打开与指定区域 LCU 匹配的 GAME 清单供 WAD 读取.
-
-        Args:
-            region: 区域名或平台别名。
-            match_mode: LCU 和 GAME 版本匹配规则。
-            **manifest_options: 传给 Manifest 的读取选项，例如 bundle_urls。
-
-        Returns:
-            拥有清单的提取器，退出上下文时关闭清单。
-
-        Raises:
-            ModuleNotFoundError: 缺少可选 WAD 依赖。
-            LeagueManifestError: 区域不可用或未找到匹配版本。
-        """
-        from riotmanifest.extractor import WADExtractor
-        from riotmanifest.extractor.wad_extractor import require_wad
-
-        require_wad()
-        pair = self.resolve_manifest_pair(region, match_mode=match_mode)
-        manifest_options.setdefault("expected_id", expected_manifest_id(pair.game.manifest_id))
-        return WADExtractor(pair.game.url, **manifest_options)
 
     def available_regions(self) -> list[str]:
         """首次调用会加载区域配置.

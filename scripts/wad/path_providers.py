@@ -112,9 +112,7 @@ class ManifestBinPathProvider:
         if champion_name is None:
             return tuple()
 
-        paths = [
-            f"data/characters/{champion_name}/skins/skin{index}.bin" for index in range(self.max_skin_id + 1)
-        ]
+        paths = [f"data/characters/{champion_name}/skins/skin{index}.bin" for index in range(self.max_skin_id + 1)]
         if self.include_champion_root_bins:
             paths.extend(
                 (

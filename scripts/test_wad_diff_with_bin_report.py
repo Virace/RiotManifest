@@ -6,28 +6,20 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import perf_counter
 
-from riotmanifest import Manifest
-from riotmanifest.diff import (
-    ManifestBinPathProvider,
-    ManifestDiffEntry,
-    ManifestDiffReport,
-    WADHeaderDiffReport,
-    diff_manifests,
-    diff_wad_headers,
-    resolve_wad_diff_paths,
-)
+from wad.path_providers import ManifestBinPathProvider
+from wad.report import WADHeaderDiffReport, diff_wad_headers
+from wad.resolve import resolve_wad_diff_paths
+
+from riotmanifest import Manifest, diff_manifests
+from riotmanifest.diff import ManifestDiffEntry, ManifestDiffReport
 from riotmanifest.game.metadata import expected_manifest_id
 
-DEFAULT_OLD_MANIFEST_URL = (
-    "https://lol.secure.dyn.riotcdn.net/channels/public/releases/65F094ADF9A65AD2.manifest"
-)
-DEFAULT_NEW_MANIFEST_URL = (
-    "https://lol.secure.dyn.riotcdn.net/channels/public/releases/BA80B75282F55531.manifest"
-)
+DEFAULT_OLD_MANIFEST_URL = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/65F094ADF9A65AD2.manifest"
+DEFAULT_NEW_MANIFEST_URL = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/BA80B75282F55531.manifest"
 DEFAULT_PATTERN = r"\.wad\.client$"
 DEFAULT_FLAGS = "zh_CN"
 DEFAULT_OUTPUT_REPORT_PATH = Path(".temp/wad-diff/manifest.json")
@@ -245,17 +237,22 @@ def _execute_full_diff(
 
         stage_start = perf_counter()
         wad_report = diff_wad_headers(
-            manifest_report=manifest_report,
+            old,
+            new,
             target_wad_files=target_wad_files,
             include_unchanged=include_unchanged,
             hash_type_mismatch_mode=hash_type_mismatch_mode,
         )
+        # 文件报告保留本轮筛选范围，目录报告只检查选中的包。
+        wad_report = replace(wad_report, manifest_report=manifest_report)
         wad_elapsed = perf_counter() - stage_start
 
         stage_start = perf_counter()
         with ManifestBinPathProvider(max_skin_id=max_skin_id) as provider:
             resolved_report = resolve_wad_diff_paths(
                 wad_report,
+                old_manifest=old,
+                new_manifest=new,
                 path_provider=provider,
                 bin_data_source_mode=bin_data_source_mode,
                 root_wad_download_dir=root_wad_download_dir,
@@ -297,9 +294,7 @@ def _build_section_stats(report: WADHeaderDiffReport) -> dict[str, int | float |
             resolved_with_path += 1
 
     target_statuses_total = resolved_with_path + unresolved
-    resolve_ratio = (
-        0.0 if target_statuses_total == 0 else round(resolved_with_path / target_statuses_total, 6)
-    )
+    resolve_ratio = 0.0 if target_statuses_total == 0 else round(resolved_with_path / target_statuses_total, 6)
     return {
         "all_status_stats": status_stats,
         "target_statuses_total": target_statuses_total,
@@ -343,9 +338,9 @@ def main() -> None:
         hash_type_mismatch_mode=args.hash_type_mismatch_mode,
     )
 
-    manifest_with_sections_output = result.resolved_report.manifest_report.dump_pretty_json(
+    manifest_with_sections_output = _write_json(
         args.output_report,
-        collapse_equal_pairs=args.collapse_manifest_equal_pairs,
+        result.resolved_report.manifest_dict(collapse_equal_pairs=args.collapse_manifest_equal_pairs),
     )
     resolved_report_output = result.resolved_report.dump_pretty_json(
         args.output_wad_report,
@@ -359,9 +354,7 @@ def main() -> None:
         "timing_seconds": result.timing_seconds,
         "sections": _build_section_stats(result.resolved_report),
         "bin_data_source_mode": args.bin_data_source_mode,
-        "root_wad_download_dir": _report_path(args.root_wad_download_dir)
-        if args.root_wad_download_dir
-        else None,
+        "root_wad_download_dir": _report_path(args.root_wad_download_dir) if args.root_wad_download_dir else None,
         "keep_downloaded_root_wads": args.keep_downloaded_root_wads,
         "download_map_root_wads": args.download_map_root_wads,
         "root_wad_download_concurrency_limit": args.root_wad_download_concurrency_limit,

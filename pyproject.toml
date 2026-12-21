@@ -25,9 +25,6 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-wad = [
-    "league-tools>=2.3.0,<3",
-]
 edge = [
     "dnspython>=2.8",
 ]
@@ -95,4 +92,5 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "D"]
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 [tool.ruff.lint.per-file-ignores]
+"scripts/wad/tests/**/*.py" = ["D100", "D101", "D102", "D103"]
 "tests/**/*.py" = ["D100", "D101", "D102", "D103"]

@@ -1,3 +1,5 @@
+import builtins
+
 import pytest
 
 from riotmanifest.game import (
@@ -116,9 +118,7 @@ def test_load_lcu_data_skips_invalid_configs(monkeypatch):
                             {
                                 "id": "EUW",
                                 "patch_url": "https://example.invalid/euw.manifest",
-                                "metadata": {
-                                    "theme_manifest": "https://example.invalid/releases/14.4.1/theme/data"
-                                },
+                                "metadata": {"theme_manifest": "https://example.invalid/releases/14.4.1/theme/data"},
                             },
                         ]
                     }
@@ -131,9 +131,7 @@ def test_load_lcu_data_skips_invalid_configs(monkeypatch):
                             {
                                 "id": "PBE",
                                 "patch_url": "https://example.invalid/pbe.manifest",
-                                "metadata": {
-                                    "theme_manifest": "https://example.invalid/releases/14.4.1/theme/pbe"
-                                },
+                                "metadata": {"theme_manifest": "https://example.invalid/releases/14.4.1/theme/pbe"},
                             },
                         ]
                     }
@@ -179,12 +177,12 @@ def test_load_game_data_skips_non_dict_release_and_available_regions(monkeypatch
     assert data.available_game_regions() == ["EUW1", "KR"]
 
 
-def test_build_lcu_extractor_requires_live_region(monkeypatch):
+def test_get_lcu_manifest_requires_live_region(monkeypatch):
     monkeypatch.setattr("riotmanifest.game.metadata.http_get_json", lambda url: {})
 
     data = LeagueManifestResolver()
     with pytest.raises(RegionConfigNotFoundError, match="EUW"):
-        data.build_lcu_extractor("EUW")
+        data.get_lcu_manifest("EUW")
 
 
 def test_metadata_helper_normalizes_region_alias_inputs() -> None:
@@ -229,9 +227,7 @@ def test_load_lcu_data_supports_version_set_alias(monkeypatch: pytest.MonkeyPatc
                             {
                                 "id": "BR",
                                 "patch_url": "https://example.invalid/br.manifest",
-                                "metadata": {
-                                    "theme_manifest": "https://example.invalid/releases/16.5.1/theme/data"
-                                },
+                                "metadata": {"theme_manifest": "https://example.invalid/releases/16.5.1/theme/data"},
                                 "region_data": {
                                     "default_region": "BR",
                                     "available_regions": ["BR", "BR1"],
@@ -269,3 +265,26 @@ def test_load_lcu_data_supports_version_set_alias(monkeypatch: pytest.MonkeyPatc
     assert manifest.region == "BR"
     assert manifest.url == "https://example.invalid/br.manifest"
     assert resolver.available_regions() == ["BR"]
+
+
+def test_resolver_without_wad(monkeypatch: pytest.MonkeyPatch) -> None:
+    """禁用 league-tools 后仍可查询版本."""
+    original = builtins.__import__
+
+    def import_without_wad(name, *args, **kwargs):
+        if name.split(".", 1)[0] == "league_tools":
+            raise ModuleNotFoundError(name="league_tools")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_without_wad)
+    requests = []
+
+    def get_json(url: str) -> dict:
+        requests.append(url)
+        return {"releases": []}
+
+    monkeypatch.setattr("riotmanifest.game.metadata.http_get_json", get_json)
+    resolver = LeagueManifestResolver()
+    resolver.load_game_data(["KR"])
+    assert resolver.list_game_candidates("KR") == []
+    assert len(requests) == 1

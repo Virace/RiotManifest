@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from rman_sample import build_manifest
 
+from riotmanifest import ManifestError
 from riotmanifest.game import (
     ConsistentGameManifestNotFoundError,
     LeagueManifestInspector,
@@ -127,6 +128,20 @@ def test_inspect_manifest_returns_unknown_for_non_lol_manifest(monkeypatch: pyte
 
     assert manifest.artifact_group == "unknown"
     assert manifest.version is None
+
+
+def test_reopen_rejects_replaced_manifest_at_custom_path(tmp_path: Path) -> None:
+    path = tmp_path / "current.manifest"
+    original, _ = build_manifest({"data.bin": [b"data"]}, manifest_id=1)
+    path.write_bytes(original)
+    ref = LeagueManifestInspector().inspect_manifest(path)
+
+    replacement, _ = build_manifest({"data.bin": [b"data"]}, manifest_id=2)
+    path.write_bytes(replacement)
+    with pytest.raises(ManifestError) as mismatch:
+        ref.open()
+    assert (mismatch.value.stage, mismatch.value.code) == ("open", "version_mismatch")
+    assert (mismatch.value.expected, mismatch.value.actual) == (1, 2)
 
 
 def test_inspect_pair_matches_ignore_revision(monkeypatch: pytest.MonkeyPatch) -> None:

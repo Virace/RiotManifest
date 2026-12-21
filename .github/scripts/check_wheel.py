@@ -17,7 +17,7 @@ def main() -> None:
     """
     parser = argparse.ArgumentParser()
     parser.add_argument("version")
-    parser.add_argument("--extra", choices=["edge", "wad"])
+    parser.add_argument("--extra", choices=["edge"])
     args = parser.parse_args()
 
     package = distribution("riotmanifest")
@@ -41,10 +41,15 @@ def main() -> None:
     if not callable(diff_manifests):
         raise RuntimeError("Manifest diff is unavailable")
 
-    # 可选包即使装在环境里，普通清单与 diff 导入也不能触发对应模块的加载。
-    for extra, module in {"edge": "dns", "wad": "league_tools"}.items():
-        if module in sys.modules or (find_spec(module) is not None) != (args.extra == extra):
-            raise RuntimeError(f"Unexpected optional dependency state for {module}")
+    if package.metadata.get_all("Provides-Extra") != ["edge"]:
+        raise RuntimeError("Unexpected optional dependencies")
+    if "dns" in sys.modules or (find_spec("dns") is not None) != (args.extra == "edge"):
+        raise RuntimeError("Unexpected DNS dependency state")
+    if find_spec("league_tools") is not None or any(
+        name.startswith(("riotmanifest/extractor/", "riotmanifest/diff/wad_", "riotmanifest/diff/path_providers", "scripts/"))
+        for name in files
+    ):
+        raise RuntimeError("Unexpected WAD dependency or application code")
     if find_spec("loguru") is not None:
         raise RuntimeError("Loguru unexpectedly installed")
     if args.extra is None and any(find_spec(module) is not None for module in ("pyzstd", "blake3")):
