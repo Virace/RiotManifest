@@ -1,0 +1,16 @@
+[package]
+name = "rman-wasm"
+description = "WebAssembly bindings for the read-only Riot Manifest index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rman-core = { path = "../rman-core", default-features = false }
+
+[target.'cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))'.dependencies]
+talc = "5.2"

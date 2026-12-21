@@ -1,0 +1,25 @@
+[workspace]
+# 与 Python 源码包保持同一工作区，避免构建时因裁掉 Wasm 成员而重写锁文件。
+members = ["crates/rman-*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+panic = "abort"
+strip = true
+
+[profile.diagnostic]
+inherits = "release"
+debug = 2
+strip = false
