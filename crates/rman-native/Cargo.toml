@@ -11,5 +11,5 @@ rman-core = { path = "../rman-core" }
 blake3 = "1.8"
 hmac = "0.12"
 rayon = "1.12"
-sha2 = "0.10"
+sha2 = "0.11"
 zstd = { version = "0.13", default-features = false }
