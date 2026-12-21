@@ -17,7 +17,13 @@ npm pack ./web --dry-run --ignore-scripts
 
 `npm test` 使用本地受控响应，无需 Riot CDN。需要联网验证时单独运行 `npm --prefix web run smoke`。它读取 [固定样本](../scripts/manifest_samples.json) 的四份清单，核对 SHA-256、结构计数、缺省参数和五段实际字节。两条解码路径复用同一批响应，Bundle 合计 13,443 字节，获取清单的流量另计。
 
-`web/dist/` 产出 ES2022 模块、声明、Wasm、项目许可证与第三方声明。包名为 `riotmanifest`，目前设为私有开发包。静态站点把整个 `dist` 放在同一版本目录，通过 HTTPS 或 localhost 引入 `./index.js` 和 `./worker.js`。使用本地 npm 包时对应入口为 `riotmanifest`、`riotmanifest/worker` 和 `riotmanifest/rman.wasm`。打包器需保留动态导入和相对 `import.meta.url` 的 Wasm、Worker 资源。不要混用不同构建的文件。
+`web/dist/` 产出 ES2022 模块、声明、Wasm、项目许可证与第三方声明。静态站点把整个 `dist` 放在同一版本目录，通过 HTTPS 或 localhost 引入 `./index.js` 和 `./worker.js`。使用 `npm install riotmanifest` 安装后，对应入口为 `riotmanifest`、`riotmanifest/worker` 和 `riotmanifest/rman.wasm`。打包器需保留动态导入和相对 `import.meta.url` 的 Wasm、Worker 资源。不要混用不同构建的文件。
+
+### 发布到 npm
+
+在 `test` 上用 `npm --prefix web version X.Y.Z --no-git-tag-version` 同步包和锁文件的版本，通过 PR 合入 `main`。手动运行 [Publish Web Package](../.github/workflows/web-publish.yml) 会构建、解包运行离线测试并上传归档和摘要，不会发布。确认后在合入的提交上创建并推送同版本的新标签 `web-vX.Y.Z`。工作流只接受属于 `main` 的正式版，核对 SHA-256 后将同一份归档发布到 [npm](https://www.npmjs.com/package/riotmanifest)。无需创建 GitHub Release，Python 发版独立进行。
+
+首次建包时，维护者可在本机[暂存开发版](https://docs.npmjs.com/staged-publishing/)让 npm 创建占位包，保留暂存记录直到正式版上线。GitHub 的 `npm` 环境只允许 `web-v*` 标签。在 npm 包设置中将 [Trusted Publisher](https://docs.npmjs.com/trusted-publishers/) 绑定到 `Virace/RiotManifest`、`web-publish.yml`、环境 `npm`，允许直接 `npm publish`。新绑定须在 48 小时内成功发布一次。之后由发布作业使用 OIDC，无需配置 `NPM_TOKEN` 或重复登录。
 
 ## 从原始清单开始
 

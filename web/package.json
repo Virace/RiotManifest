@@ -1,8 +1,13 @@
 {
   "name": "riotmanifest",
-  "version": "3.0.0-dev.0",
-  "private": true,
+  "version": "3.0.0",
   "description": "Read verified Riot Manifest file ranges in the browser",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Virace/RiotManifest.git",
+    "directory": "web"
+  },
+  "homepage": "https://github.com/Virace/RiotManifest/blob/main/docs/web.md",
   "type": "module",
   "license": "GPL-3.0-only",
   "exports": {
@@ -16,7 +21,9 @@
     },
     "./rman.wasm": "./dist/rman.wasm"
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc && node scripts/build.mjs",
     "build:debug": "tsc --outDir build/debug && node scripts/build.mjs --debug",
