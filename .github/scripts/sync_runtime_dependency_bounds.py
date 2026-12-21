@@ -1,4 +1,4 @@
-"""Sync runtime dependency lower bounds to versions locked in uv.lock."""
+"""将基础安装的运行时依赖下限同步至 uv.lock."""
 
 from __future__ import annotations
 
@@ -39,18 +39,27 @@ def _version_key(version: str) -> tuple[int | str, ...]:
 
 
 def _locked_versions(lock_path: Path) -> dict[str, str]:
+    """只同步所有目标环境共用的版本，避免用单一平台的版本抬高下限."""
     data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
-    versions: dict[str, str] = {}
+    versions: dict[str, set[str]] = {}
     for package in data.get("package", []):
         name = package.get("name")
         version = package.get("version")
         if isinstance(name, str) and isinstance(version, str):
-            versions[_normalize_name(name)] = version
-    return versions
+            versions.setdefault(_normalize_name(name), set()).add(version)
+    return {name: next(iter(values)) for name, values in versions.items() if len(values) == 1}
 
 
 def sync_runtime_bounds(pyproject_path: Path, lock_path: Path) -> list[str]:
-    """Update [project].dependencies lower bounds when uv.lock has newer versions."""
+    """只修改基础运行时依赖，保留可选、开发和构建依赖的版本约束.
+
+    Args:
+        pyproject_path: 项目元数据文件。
+        lock_path: uv 锁文件。
+
+    Returns:
+        本轮修改的依赖及其新旧版本。
+    """
     lines = pyproject_path.read_text(encoding="utf-8").splitlines(keepends=True)
     locked = _locked_versions(lock_path)
     changed: list[str] = []
@@ -98,7 +107,15 @@ def sync_runtime_bounds(pyproject_path: Path, lock_path: Path) -> list[str]:
             output_lines.append(line)
 
     if changed:
-        pyproject_path.write_text("".join(output_lines), encoding="utf-8", newline="\n")
+        # 自动发补丁前按 TOML 结构复核实际改动，避免误改 extra 和构建后端。
+        updated = "".join(output_lines)
+        old = tomllib.loads("".join(lines))
+        new = tomllib.loads(updated)
+        old["project"].pop("dependencies")
+        new["project"].pop("dependencies")
+        if old != new:
+            raise ValueError("Refusing to modify fields outside [project].dependencies")
+        pyproject_path.write_text(updated, encoding="utf-8", newline="\n")
 
     return changed
 

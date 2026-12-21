@@ -21,187 +21,148 @@ on:
         type: string
 
 permissions:
-  actions: write
-  contents: write
+  contents: read
 
 concurrency:
   group: dependency-patch-release-main
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Create dependency patch release
+  prepare:
+    name: Check Python runtime dependencies
+    if: inputs.dry_run || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.12"
+    outputs:
+      version: ${{ steps.patch.outputs.version }}
     steps:
-      - name: Resolve checkout ref
-        id: checkout-ref
-        run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.dry_run }}" == "true" ]]; then
-            echo "ref=${{ inputs.source_ref }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "ref=main" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Checkout main
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ steps.checkout-ref.outputs.ref }}
+          ref: ${{ inputs.dry_run && inputs.source_ref || github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
-          enable-cache: true
+          enable-cache: false
 
-      - name: Resolve run mode
-        id: mode
-        run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.dry_run }}" == "true" ]]; then
-            echo "dry_run=true" >> "$GITHUB_OUTPUT"
-            echo "Dry-run mode enabled."
-          else
-            echo "dry_run=false" >> "$GITHUB_OUTPUT"
-            echo "Release mode enabled."
-          fi
-
-      - name: Check dependency-only push scope
+      - name: Check stable version and dependency-only push scope
         id: scope
+        env:
+          BEFORE: ${{ github.event.before }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "eligible=true" >> "$GITHUB_OUTPUT"
+          version="$(uv version --short)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Development and pre-release versions do not receive automatic patches."
             exit 0
           fi
 
-          SUBJECT="$(git log -1 --pretty=%s)"
-          echo "subject=${SUBJECT}"
-          if [[ "${SUBJECT}" != chore\(deps\):* ]]; then
-            echo "eligible=false" >> "$GITHUB_OUTPUT"
-            echo "Latest commit is not a runtime dependency update commit."
-            exit 0
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            if [[ "$(git log -1 --pretty=%s)" != chore\(deps\):* ]]; then
+              echo "Not a runtime dependency commit."
+              exit 0
+            fi
+            changed="$(git diff --name-only "$BEFORE" "$GITHUB_SHA")"
+            if grep -Ev '^(pyproject\.toml|uv\.lock)$' <<< "$changed"; then
+              echo "Changes outside Python dependency metadata."
+              exit 0
+            fi
           fi
-
-          CHANGED_FILES="$(git diff --name-only "${{ github.event.before }}" "${{ github.sha }}")"
-          echo "${CHANGED_FILES}"
-          UNEXPECTED="$(echo "${CHANGED_FILES}" | grep -Ev '^(pyproject\.toml|uv\.lock)$' || true)"
-          if [[ -n "${UNEXPECTED}" ]]; then
-            echo "eligible=false" >> "$GITHUB_OUTPUT"
-            echo "Unexpected files changed:"
-            echo "${UNEXPECTED}"
-            exit 0
-          fi
-
           echo "eligible=true" >> "$GITHUB_OUTPUT"
 
-      - name: Check lock file
+      - name: Prepare dependency bounds and patch version
         if: steps.scope.outputs.eligible == 'true'
-        run: uv lock --check
-
-      - name: Run tests
-        if: steps.scope.outputs.eligible == 'true'
-        run: uv run pytest -q
-
-      - name: Sync runtime dependency bounds
-        if: steps.scope.outputs.eligible == 'true'
-        id: sync
+        id: patch
         run: |
-          python .github/scripts/sync_runtime_dependency_bounds.py > dependency-bound-changes.txt
-          if [[ -s dependency-bound-changes.txt ]]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            cat dependency-bound-changes.txt
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "No runtime dependency lower bounds changed."
+          uv lock --check
+          changes="$(python .github/scripts/sync_runtime_dependency_bounds.py)"
+          if [[ -z "$changes" ]]; then
+            echo "No base runtime dependency lower bounds changed."
+            exit 0
           fi
+          echo "$changes"
+          version="$(python .github/scripts/bump_patch_version.py)"
+          uv lock
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Stop for dev-only or indirect-only dependency updates
-        if: steps.scope.outputs.eligible == 'true' && steps.sync.outputs.changed != 'true'
-        run: echo "No PyPI release needed."
-
-      - name: Bump patch version
-        if: steps.sync.outputs.changed == 'true'
-        id: version
+      - name: Check and build with the proposed metadata
+        if: inputs.dry_run || steps.patch.outputs.version != ''
         run: |
-          VERSION="$(python .github/scripts/bump_patch_version.py)"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          rustup toolchain install stable --profile minimal
+          uv run --locked --all-extras pytest -q
+          uv build --no-sources
 
-      - name: Re-lock after pyproject changes
-        if: steps.sync.outputs.changed == 'true'
-        run: uv lock
-
-      - name: Build distributions
-        if: steps.sync.outputs.changed == 'true'
-        run: uv build
-
-      - name: Generate dry-run release notes
-        if: steps.sync.outputs.changed == 'true' && steps.mode.outputs.dry_run == 'true'
+      - name: Generate release notes and inspect the patch
+        if: steps.patch.outputs.version != ''
         run: |
-          PREVIOUS_TAG="$(git describe --tags --abbrev=0 --match 'v*' HEAD)"
-          echo "previous_tag=${PREVIOUS_TAG}"
+          previous="$(git describe --tags --abbrev=0 --match 'v*' HEAD)"
           python .github/scripts/dependency_release_notes.py \
-            --old-ref "${PREVIOUS_TAG}" \
+            --old-ref "$previous" \
             --new-ref WORKTREE \
             --output dependency-release-notes.md
           cat dependency-release-notes.md
+          git diff --check -- pyproject.toml uv.lock
+          git diff -- pyproject.toml uv.lock > dependency.patch
+          cat dependency.patch
 
-      - name: Stop after dry run
-        if: steps.sync.outputs.changed == 'true' && steps.mode.outputs.dry_run == 'true'
-        run: |
-          echo "Dry run completed. The following changes would be committed:"
-          git diff -- pyproject.toml uv.lock
+      - name: Save the tested metadata for the release job
+        if: steps.patch.outputs.version != '' && !inputs.dry_run
+        uses: actions/upload-artifact@v7
+        with:
+          name: dependency-patch
+          path: |
+            dependency.patch
+            dependency-release-notes.md
+          if-no-files-found: error
 
-      - name: Commit version and dependency bounds
-        if: steps.sync.outputs.changed == 'true' && steps.mode.outputs.dry_run != 'true'
+  release:
+    name: Create dependency patch release
+    needs: prepare
+    if: github.ref == 'refs/heads/main' && !inputs.dry_run && needs.prepare.outputs.version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+    env:
+      TAG: v${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: dependency-patch
+          path: ${{ runner.temp }}/release
+
+      - name: Commit and push the tested patch and tag together
         run: |
+          git apply --index "$RUNNER_TEMP/release/dependency.patch"
+          if git diff --cached --name-only | grep -Ev '^(pyproject\.toml|uv\.lock)$'; then
+            echo "::error::Unexpected changes in dependency patch"
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add pyproject.toml uv.lock
-          git commit -m "chore(release): 发布依赖更新 v${{ steps.version.outputs.version }}"
+          git commit -m "chore(release): 发布依赖更新 $TAG"
+          git tag -a "$TAG" -m "release: $TAG"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG"
 
-      - name: Generate release notes
-        if: steps.sync.outputs.changed == 'true' && steps.mode.outputs.dry_run != 'true'
-        run: |
-          PREVIOUS_TAG="$(git describe --tags --abbrev=0 --match 'v*' HEAD^)"
-          echo "previous_tag=${PREVIOUS_TAG}"
-          python .github/scripts/dependency_release_notes.py \
-            --old-ref "${PREVIOUS_TAG}" \
-            --new-ref HEAD \
-            --output dependency-release-notes.md
-          cat dependency-release-notes.md
-
-      - name: Create tag
-        if: steps.sync.outputs.changed == 'true' && steps.mode.outputs.dry_run != 'true'
-        run: |
-          git tag -a "${{ steps.version.outputs.tag }}" -m "release: ${{ steps.version.outputs.tag }}"
-
-      - name: Push main and tag
-        if: steps.sync.outputs.changed == 'true' && steps.mode.outputs.dry_run != 'true'
-        run: |
-          git push origin main
-          git push origin "${{ steps.version.outputs.tag }}"
-
-      - name: Create GitHub Release
-        if: steps.sync.outputs.changed == 'true' && steps.mode.outputs.dry_run != 'true'
+      - name: Create GitHub Release and dispatch PyPI workflow
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ steps.version.outputs.tag }}" \
-            --repo "${{ github.repository }}" \
-            --target main \
-            --title "${{ steps.version.outputs.tag }}" \
-            --notes-file dependency-release-notes.md
-
-      - name: Dispatch PyPI publish workflow
-        if: steps.sync.outputs.changed == 'true' && steps.mode.outputs.dry_run != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/release/dependency-release-notes.md"
           gh workflow run python-publish.yml \
-            --repo "${{ github.repository }}" \
+            --repo "$GITHUB_REPOSITORY" \
             --ref main \
-            -f tag_name="${{ steps.version.outputs.tag }}"
+            -f tag_name="$TAG"

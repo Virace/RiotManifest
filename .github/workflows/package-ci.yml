@@ -5,33 +5,96 @@ on:
     branches:
       - main
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_sha:
+        description: "Verified release commit"
+        type: string
+        required: true
 
 permissions:
   contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   test:
     name: Test and Build
     runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.12"
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+          persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
 
-      - name: Check lock file
-        run: uv lock --check
+      - name: Check lock files and Rust workspace
+        run: |
+          uv lock --check
+          rustup toolchain install stable --profile minimal --component rustfmt
+          cargo fmt --all --check
+          cargo test --workspace --locked
 
-      - name: Run tests
-        run: uv run pytest -q
+      - name: Build wheel from the source distribution
+        run: uv build --no-sources
 
-      - name: Build distributions
-        run: uv build
+      - name: Verify base and optional installs in isolation
+        run: |
+          version="$(uv version --short)"
+          set -- dist/*.whl
+          test "$#" -eq 1
+          wheel="$1"
+          uv run --isolated --no-project --python 3.10 --with "$wheel" \
+            python -I .github/scripts/check_wheel.py "$version"
+          for extra in edge wad; do
+            uv run --isolated --no-project --with "${wheel}[$extra]" \
+              python -I .github/scripts/check_wheel.py "$version" --extra "$extra"
+          done
+
+      - name: Run Python tests against the installed wheel
+        run: |
+          uv sync --locked --all-extras --no-install-project
+          uv pip install --python .venv/bin/python --no-deps dist/*.whl
+          uv run --no-sync pytest -q
+
+      - name: Save the tested source distribution
+        if: inputs.release_sha != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  web:
+    name: Build and test Web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Wasm and TypeScript, run local checks and report sizes
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          npm --prefix web ci --ignore-scripts
+          npm --prefix web run build
+          npm --prefix web test
+          npm --prefix web run size
+          npm pack ./web --dry-run --ignore-scripts

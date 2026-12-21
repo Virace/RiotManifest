@@ -16,7 +16,7 @@ jobs:
   merge:
     name: Merge low-risk Dependabot PR
     runs-on: ubuntu-latest
-    if: github.event.workflow_run.conclusion == 'success'
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
     steps:
       - name: Resolve pull request
         id: pr
@@ -38,22 +38,13 @@ jobs:
             });
 
             const title = data.title || '';
-            const runtimeDependencies = new Set([
-              'aiohttp',
-              'blake3',
-              'league-tools',
-              'loguru',
-              'pyzstd',
-              'urllib3',
-            ]);
+            const runtimeDependencies = new Set(['aiohttp', 'urllib3']);
             const dependencyMatch = title.match(/\bbump\s+([^\s]+)\s+from\b/i);
             const dependencyName = dependencyMatch?.[1]?.toLowerCase();
-            const isRuntimeDependencyUpdate =
-              title.startsWith('chore(deps):') &&
-              !title.startsWith('chore(deps-dev):');
+            const isRuntimeDependencyUpdate = title.startsWith('chore(deps):');
             const isRuntimeGroupUpdate =
-              data.head.ref.includes('/runtime-dependencies') ||
-              title.toLowerCase().includes('runtime-dependencies');
+              /^dependabot\/uv\/(?:main\/)?runtime-dependencies-/.test(data.head.ref) &&
+              /^chore\(deps\): bump the runtime-dependencies group\b/i.test(title);
             const versionMatch = title.match(/\bfrom\s+v?(\d+)(?:\.\d+)*\s+to\s+v?(\d+)(?:\.\d+)*/i);
             const majorUpdate = versionMatch ? versionMatch[1] !== versionMatch[2] : false;
             const isAllowedRuntimeSingleUpdate =
@@ -62,8 +53,12 @@ jobs:
               versionMatch !== null;
             const eligible =
               data.user?.login === 'dependabot[bot]' &&
+              data.state === 'open' &&
+              !data.draft &&
+              data.head.repo?.full_name === context.payload.repository.full_name &&
+              data.head.sha === context.payload.workflow_run.head_sha &&
               data.base.ref === 'main' &&
-              data.head.ref.startsWith('dependabot/') &&
+              data.head.ref.startsWith('dependabot/uv/') &&
               isRuntimeDependencyUpdate &&
               (isRuntimeGroupUpdate || isAllowedRuntimeSingleUpdate) &&
               data.mergeable_state !== 'dirty' &&
@@ -76,6 +71,7 @@ jobs:
             core.info(`major_update=${majorUpdate}`);
             core.setOutput('eligible', eligible ? 'true' : 'false');
             core.setOutput('number', String(data.number));
+            core.setOutput('sha', data.head.sha);
 
       - name: Check changed files
         if: steps.pr.outputs.eligible == 'true'
@@ -90,15 +86,10 @@ jobs:
               per_page: 100,
             });
 
-            const allowed = new Set([
-              'pyproject.toml',
-              'uv.lock',
-              '.github/dependabot.yml',
-            ]);
-            const allowedWorkflow = /^\.github\/workflows\/[^/]+\.ya?ml$/;
+            const allowed = new Set(['pyproject.toml', 'uv.lock']);
             const unexpected = files
-              .map((file) => file.filename)
-              .filter((name) => !allowed.has(name) && !allowedWorkflow.test(name));
+              .filter((file) => !allowed.has(file.filename) || file.status !== 'modified')
+              .map((file) => file.filename);
 
             if (unexpected.length > 0) {
               core.setFailed(`Unexpected files in Dependabot PR: ${unexpected.join(', ')}`);
@@ -109,7 +100,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
-        run: gh pr merge "$PR_NUMBER" --squash --delete-branch --repo "${{ github.repository }}"
+          HEAD_SHA: ${{ steps.pr.outputs.sha }}
+        run: gh pr merge "$PR_NUMBER" --match-head-commit "$HEAD_SHA" --squash --delete-branch --repo "$GITHUB_REPOSITORY"
 
       - name: Dispatch dependency release check
         if: steps.pr.outputs.eligible == 'true'
