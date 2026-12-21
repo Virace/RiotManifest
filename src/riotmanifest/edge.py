@@ -5,7 +5,7 @@ riotcdn 域名背后由多家 CDN 加权轮换（CNAME TTL 极短），系统 DN
 选出赢家池，并以 aiohttp 自定义 resolver 将受管域名的连接轮转分摊到赢家 IP，周期性刷新。
 
 定位为稳定性兜底层：dnspython 为可选运行时依赖（`pip install riotmanifest[edge]`），
-任何发现 / 探测环节失败都会优雅回退系统 DNS，行为不会劣于未启用状态。
+发现或探测失败时保留可用候选，池为空则回退系统 DNS。
 """
 
 from __future__ import annotations
@@ -13,7 +13,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import ipaddress
+import logging
 import socket
 import ssl
 import time
@@ -22,20 +24,28 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import partial
 from http.client import HTTPSConnection
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse, urlsplit
 
 from aiohttp.abc import AbstractResolver, ResolveResult
 from aiohttp.resolver import DefaultResolver
-from loguru import logger
 from urllib3.util import Timeout
 
+from riotmanifest.diagnostics import emit, operation_id
+from riotmanifest.downloader.staging import run_blocking
+from riotmanifest.reader import validate_response
 from riotmanifest.utils.http_client import http_get
 
 if TYPE_CHECKING:
-    from riotmanifest.manifest import PatcherBundle, PatcherManifest
+    from riotmanifest.manifest import Manifest
 
 _DNS_TIMEOUT = 3.0
 _MIN_PROBE_BUNDLE_BYTES = 1024 * 1024
+_DISCOVERY = contextvars.ContextVar("edge_operation", default="")
+
+
+def _event(level: int, event: str, **fields: object) -> None:
+    """同一轮候选发现和探测共用操作标识，只记录已筛选的字段."""
+    emit("edge", level, event, operation_id=_DISCOVERY.get() or operation_id(), stage="edge", **fields)
 
 
 def _import_dns() -> Any:
@@ -89,7 +99,7 @@ def _udp_ips(host: str, servers: Sequence[str], timeout: float) -> set[str]:
             query = dns.message.make_query(host, "A")
             ips |= _answer_ips(dns.query.udp(query, server, timeout=timeout))
         except Exception as exc:
-            logger.debug("UDP DNS 查询失败: host={}, server={}, error={}", host, server, exc)
+            _event(logging.DEBUG, "udp_failed", host=host, reason=type(exc).__name__)
     return ips
 
 
@@ -118,9 +128,9 @@ def _public_ip(timeout: float) -> str | None:
                 except ValueError:
                     continue
     except Exception as exc:
-        logger.warning("出口 IP 探测失败，DoH 降级为不带 ECS: {}", exc)
+        _event(logging.WARNING, "ecs_unavailable", reason=type(exc).__name__)
         return None
-    logger.warning("出口 IP 探测未返回 IPv4，DoH 降级为不带 ECS")
+    _event(logging.WARNING, "ecs_unavailable", reason="no_ipv4")
     return None
 
 
@@ -189,7 +199,7 @@ def _probe_ip(ip: str, probe_url: str, range_bytes: int, timeout: float) -> tupl
         timeout: 连接与读取超时秒数.
 
     Returns:
-        (TTFB 秒, 全量读取耗时秒)；状态非 200/206、超时、SSL 错误等任何失败返回 None.
+        (TTFB 秒, 完整区间耗时秒)，状态非 206、长度不符或探测失败时返回 None。
     """
     parsed = urlparse(probe_url)
     host = parsed.hostname
@@ -201,27 +211,18 @@ def _probe_ip(ip: str, probe_url: str, range_bytes: int, timeout: float) -> tupl
     conn = _PinnedHTTPS(ip, host, port=parsed.port or 443, timeout=timeout)
     try:
         started = time.monotonic()
-        conn.request("GET", path, headers={"Range": f"bytes=0-{range_bytes - 1}", "Host": host})
+        conn.request("GET", path, headers={"Range": f"bytes=0-{range_bytes - 1}", "Host": host, "Accept-Encoding": "identity"})
         response = conn.getresponse()
         ttfb = time.monotonic() - started
-        if response.status not in (200, 206):
-            logger.debug("探测状态异常: ip={}, status={}", ip, response.status)
+        validate_response(response.status, response.headers, 0, range_bytes)
+        if len(response.read(range_bytes + 1)) != range_bytes:
             return None
-        response.read()
         return ttfb, time.monotonic() - started
     except Exception as exc:
-        logger.debug("探测失败: ip={}, error={}", ip, exc)
+        _event(logging.DEBUG, "probe_failed", ip=ip, reason=type(exc).__name__)
         return None
     finally:
         conn.close()
-
-
-def _bundle_size(bundle: PatcherBundle) -> int:
-    """按末尾 chunk 的 offset+size 计算 bundle 压缩体总字节数；无 chunk 时为 0."""
-    if not bundle.chunks:
-        return 0
-    last = bundle.chunks[-1]
-    return last.offset + last.size
 
 
 class _EdgeResolver(AbstractResolver):
@@ -316,7 +317,7 @@ class EdgeSelector:
         try:
             await self._refresh()
         except Exception as exc:
-            logger.warning("EdgeSelector 首轮探测失败，暂以系统 DNS 兜底: {}", exc)
+            _event(logging.WARNING, "initial_probe_failed", reason=type(exc).__name__)
         self._refresh_task = asyncio.create_task(self._refresh_loop())
         return self
 
@@ -335,15 +336,14 @@ class EdgeSelector:
         return self._resolver
 
     @classmethod
-    def for_manifest(cls, manifest: PatcherManifest, **kwargs: Any) -> EdgeSelector:
+    def for_manifest(cls, manifest: Manifest, **kwargs: Any) -> EdgeSelector:
         """从 manifest 构建选择器：提取 bundle 域名并挑选合适的探测 bundle.
 
         探测目标取“总大小 ≥1MB 的最小 bundle”，兼顾探测代表性与流量开销；
         全部不足 1MB 时取最大者。
 
         Args:
-            manifest: 已解析的 manifest 实例；优先读取 `bundle_urls` 列表，
-                不存在时退回单一 `bundle_url`.
+            manifest: 已解析且配置了至少一个 Bundle 镜像的清单。
             **kwargs: 透传给构造函数的其余关键字参数.
 
         Returns:
@@ -352,18 +352,22 @@ class EdgeSelector:
         Raises:
             ValueError: manifest 不含任何带 chunk 的 bundle 时抛出.
         """
-        urls: list[str] = list(getattr(manifest, "bundle_urls", None) or [manifest.bundle_url])
+        urls = manifest.bundle_urls
+        if not urls:
+            raise ValueError("边缘探测需要至少一个 Bundle 镜像")
         hostnames: list[str] = []
         for url in urls:
             host = urlparse(url).hostname
             if host and host not in hostnames:
                 hostnames.append(host)
-        bundles = [bundle for bundle in manifest.bundles if bundle.chunks]
+        bundles = [bundle for bundle in manifest.bundles if bundle.size]
         if not bundles:
             raise ValueError("manifest 不含任何带 chunk 的 bundle，无法选择探测目标")
-        eligible = [bundle for bundle in bundles if _bundle_size(bundle) >= _MIN_PROBE_BUNDLE_BYTES]
-        target = min(eligible, key=_bundle_size) if eligible else max(bundles, key=_bundle_size)
-        probe_url = urljoin(urls[0], f"{target.bundle_id:016X}.bundle")
+        eligible = [bundle for bundle in bundles if bundle.size >= _MIN_PROBE_BUNDLE_BYTES]
+        target = min(eligible, key=lambda b: b.size) if eligible else max(bundles, key=lambda b: b.size)
+        kwargs["probe_range_bytes"] = min(target.size, kwargs.get("probe_range_bytes", _MIN_PROBE_BUNDLE_BYTES))
+        base = urlsplit(urls[0])
+        probe_url = base._replace(path=f"{base.path.rstrip('/')}/{target.id:016X}.bundle", fragment="").geturl()
         return cls(hostnames, probe_url, **kwargs)
 
     def _winners_for(self, host: str, family: int) -> list[str]:
@@ -397,7 +401,7 @@ class EdgeSelector:
                 try:
                     candidates |= fetch()
                 except Exception as exc:
-                    logger.warning("候选发现失败: source={}, host={}, error={}", name, host, exc)
+                    _event(logging.WARNING, "discovery_failed", source=name, host=host, reason=type(exc).__name__)
         return candidates
 
     def _probe_all(self, candidates: Sequence[str]) -> list[tuple[str, float, float]]:
@@ -409,14 +413,17 @@ class EdgeSelector:
         ranked: list[tuple[str, float, float]] = []
         with ThreadPoolExecutor(max_workers=min(8, max(1, len(candidates)))) as pool:
             futures = {
-                pool.submit(_probe_ip, ip, self._probe_url, self._probe_range_bytes, self._probe_timeout): ip
+                pool.submit(
+                    contextvars.copy_context().run, _probe_ip, ip, self._probe_url,
+                    self._probe_range_bytes, self._probe_timeout,
+                ): ip
                 for ip in candidates
             }
             for future in as_completed(futures):
                 try:
                     timing = future.result()
                 except Exception as exc:
-                    logger.warning("探测异常: ip={}, error={}", futures[future], exc)
+                    _event(logging.WARNING, "probe_failed", ip=futures[future], reason=type(exc).__name__)
                     continue
                 if timing is not None:
                     ranked.append((futures[future], timing[0], timing[1]))
@@ -428,26 +435,19 @@ class EdgeSelector:
 
         发现结果为空或全部探测失败时赢家池置空，resolver 随之回退系统 DNS。
         """
-        started = time.monotonic()
-        candidates = await asyncio.to_thread(self._discover)
-        ranked: list[tuple[str, float, float]] = []
-        if candidates:
-            ranked = await asyncio.to_thread(self._probe_all, sorted(candidates))
-        self._winners = tuple(ip for ip, _, _ in ranked[: self._winner_count])
-        elapsed = time.monotonic() - started
-        if self._winners:
-            logger.info(
-                "EdgeSelector 赢家更新: winners={}, candidates={}, elapsed={:.2f}s",
-                self._winners,
-                len(candidates),
-                elapsed,
+        token = _DISCOVERY.set(operation_id())
+        try:
+            started = time.monotonic()
+            candidates = await run_blocking(self._discover)
+            ranked = await run_blocking(self._probe_all, sorted(candidates)) if candidates else []
+            self._winners = tuple(ip for ip, _, _ in ranked[: self._winner_count])
+            _event(
+                logging.INFO if self._winners else logging.WARNING,
+                "winners_updated" if self._winners else "system_dns_fallback",
+                winners=self._winners, candidates=len(candidates), elapsed_seconds=time.monotonic() - started,
             )
-        else:
-            logger.warning(
-                "EdgeSelector 无可用赢家，回退系统 DNS: candidates={}, elapsed={:.2f}s",
-                len(candidates),
-                elapsed,
-            )
+        finally:
+            _DISCOVERY.reset(token)
 
     async def _refresh_loop(self) -> None:
         """按 refresh_interval 周期刷新赢家池；单轮失败记录告警后继续下一轮."""
@@ -456,4 +456,4 @@ class EdgeSelector:
             try:
                 await self._refresh()
             except Exception as exc:
-                logger.warning("EdgeSelector 刷新失败，保留现有赢家池: {}", exc)
+                _event(logging.WARNING, "refresh_failed", reason=type(exc).__name__)

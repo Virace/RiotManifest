@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
 from os import PathLike
 from pathlib import Path
@@ -16,16 +17,19 @@ from riotmanifest.diff.manifest_diff import (
     ManifestDiffReport,
     ManifestDiffStatus,
     ManifestInput,
+    _attach_manifest_runtime_context,
     _collapse_equal_manifest_fields,
     _collect_target_files,
     _diff_file_fields,
-    _ensure_manifest,
     _normalize_target_files,
     _validate_overlap_threshold,
     diff_manifests,
 )
-from riotmanifest.extractor.wad_extractor import WADExtractor
-from riotmanifest.manifest import PatcherFile, PatcherManifest
+from riotmanifest.errors import ManifestError
+from riotmanifest.extractor import ExtractionFailure, WADExtractor
+from riotmanifest.extractor.wad_extractor import require_wad
+from riotmanifest.game.metadata import expected_manifest_id
+from riotmanifest.manifest import File, Manifest
 
 WADDiffStatus = Literal["added", "removed", "changed", "unchanged", "error"]
 ManifestReportRenderMode = Literal["full", "summary", "none"]
@@ -42,7 +46,7 @@ class WADSectionSignature:
     section_type: int
     subchunk_count: int
     duplicate: bool
-    sha256: int | None
+    checksum: int | None
 
     @classmethod
     def from_section(cls, section: Any) -> WADSectionSignature:
@@ -56,7 +60,8 @@ class WADSectionSignature:
         """
         subchunk_count = section.subchunk_count if hasattr(section, "subchunk_count") else 0
         duplicate = section.duplicate if hasattr(section, "duplicate") else False
-        sha256 = section.sha256 if hasattr(section, "sha256") else None
+        # league-tools 的历史字段名为 sha256，实际是存储字节的 64 位校验值。
+        checksum = getattr(section, "sha256", None)
         return cls(
             path_hash=int(section.path_hash),
             size=int(section.size),
@@ -64,18 +69,18 @@ class WADSectionSignature:
             section_type=int(section.type),
             subchunk_count=int(subchunk_count),
             duplicate=bool(duplicate),
-            sha256=_as_optional_int(sha256),
+            checksum=int(checksum) if checksum is not None else None,
         )
 
     def sort_key(self) -> tuple[int, int, int, int, bool, int]:
-        """返回可排序键，便于比较 section 多重集合。."""
+        """返回可排序键，便于比较 section 多重集合."""
         return (
             self.size,
             self.compressed_size,
             self.section_type,
             self.subchunk_count,
             self.duplicate,
-            self.sha256 if self.sha256 is not None else -1,
+            self.checksum if self.checksum is not None else -1,
         )
 
 
@@ -99,6 +104,7 @@ class WADFileDiffEntry:
     section_diffs: tuple[WADSectionDiffEntry, ...]
     missing_focused_paths: tuple[str, ...]
     warning: str | None = None
+    failures: tuple[ExtractionFailure, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -128,7 +134,7 @@ class WADHeaderDiffReport:
         collapse_manifest_equal_pairs: bool = False,
         manifest_report_mode: ManifestReportRenderMode = "full",
     ) -> dict[str, Any]:
-        """序列化为可 JSON 化的字典结构。.
+        """序列化为可 JSON 化的字典结构.
 
         Args:
             collapse_manifest_equal_pairs: 是否压缩内嵌 manifest_report 中
@@ -166,7 +172,7 @@ class WADHeaderDiffReport:
         collapse_manifest_equal_pairs: bool = False,
         manifest_report_mode: ManifestReportRenderMode = "full",
     ) -> str:
-        """返回美化后的 JSON 文本。.
+        """返回美化后的 JSON 文本.
 
         Args:
             indent: 缩进空格数。
@@ -197,7 +203,7 @@ class WADHeaderDiffReport:
         collapse_manifest_equal_pairs: bool = False,
         manifest_report_mode: ManifestReportRenderMode = "full",
     ) -> str:
-        """将报告写入本地 JSON 文件并返回写入路径。.
+        """将报告写入本地 JSON 文件并返回写入路径.
 
         Args:
             output_path: 输出文件路径。
@@ -241,9 +247,9 @@ def diff_wad_headers(
     """比较两个 Manifest 中 WAD 文件头部索引差异.
 
     Args:
-        old_manifest: 旧版本 Manifest，支持 `PatcherManifest` 实例或 manifest 路径/URL。
+        old_manifest: 旧版本 Manifest，支持 `Manifest` 实例或 manifest 路径/URL。
             为空时会尝试从 `manifest_report` 里复用上一次 diff 的运行时上下文。
-        new_manifest: 新版本 Manifest，支持 `PatcherManifest` 实例或 manifest 路径/URL。
+        new_manifest: 新版本 Manifest，支持 `Manifest` 实例或 manifest 路径/URL。
             为空时会尝试从 `manifest_report` 里复用上一次 diff 的运行时上下文。
         manifest_report: 可选，已计算好的 Manifest diff 报告。
             传入后会复用该报告，不再重复执行 `diff_manifests`。
@@ -255,7 +261,7 @@ def diff_wad_headers(
         include_unchanged: 是否包含未变化 WAD 的结果；关闭时也会过滤
             `section_diffs` 中 `status='unchanged'` 的内部条目。
         filter_source: 过滤基准来源，语义与 `diff_manifests` 相同。
-        hash_type_mismatch_mode: 当 `chunk_hash_types` 不一致时的处理策略，语义与
+        hash_type_mismatch_mode: 当 分片哈希算法不一致时的处理策略，语义与
             `diff_manifests` 相同。
         overlap_warning_threshold: Manifest 公共路径重叠率告警阈值。
 
@@ -265,19 +271,25 @@ def diff_wad_headers(
     Raises:
         ValueError: 未提供 `target_wad_files` 时抛出。
     """
+    require_wad()
     _validate_overlap_threshold(overlap_warning_threshold)
+    requested_targets = _normalize_target_files(target_wad_files)
+    if not requested_targets:
+        raise ValueError("diff_wad_headers 必须显式提供 target_wad_files，建议先筛选后再执行 WAD 头部对比。")
+    requested_wad_targets = {
+        lowered: raw for lowered, raw in requested_targets.items() if lowered.endswith(".wad.client")
+    }
+    if not requested_wad_targets:
+        raise ValueError("target_wad_files 中没有有效的 .wad.client 路径。")
+
     old_manifest_obj, new_manifest_obj = _resolve_manifest_inputs(
         old_manifest=old_manifest,
         new_manifest=new_manifest,
         manifest_report=manifest_report,
     )
-
-    requested_targets = _normalize_target_files(target_wad_files)
-    if not requested_targets:
-        raise ValueError("diff_wad_headers 必须显式提供 target_wad_files，建议先筛选后再执行 WAD 头部对比。")
-    requested_wad_targets = {lowered: raw for lowered, raw in requested_targets.items() if lowered.endswith(".wad.client")}
-    if not requested_wad_targets:
-        raise ValueError("target_wad_files 中没有有效的 .wad.client 路径。")
+    if inner_paths is not None and not isinstance(inner_paths, Mapping):
+        # 同一候选迭代器要用于多个归档，首个 WAD 不能消耗其余目标的候选。
+        inner_paths = tuple(inner_paths)
 
     report = manifest_report
     if report is None:
@@ -295,6 +307,11 @@ def diff_wad_headers(
             overlap_warning_threshold=overlap_warning_threshold,
         )
 
+    elif old_manifest is not None:
+        # 复用报告时只给新结果绑定显式提供的读取源，保持输入报告不变。
+        report = replace(report)
+        _attach_manifest_runtime_context(report, old_manifest_obj, new_manifest_obj)
+
     old_wads = _collect_target_files(old_manifest_obj, requested_wad_targets)
     new_wads = _collect_target_files(new_manifest_obj, requested_wad_targets)
     path_status = _build_wad_path_status(
@@ -306,9 +323,7 @@ def diff_wad_headers(
     file_results: list[WADFileDiffEntry] = []
     warnings = list(report.summary.warnings)
 
-    old_extractor = WADExtractor(old_manifest_obj)
-    new_extractor = WADExtractor(new_manifest_obj)
-    try:
+    with WADExtractor(old_manifest_obj) as old_extractor, WADExtractor(new_manifest_obj) as new_extractor:
         for wad_path in sorted(path_status):
             status = path_status[wad_path]
             if status == "added":
@@ -341,14 +356,25 @@ def diff_wad_headers(
             try:
                 old_header = old_extractor.get_wad_header(old_file)
                 new_header = new_extractor.get_wad_header(new_file)
-            except Exception as exc:  # noqa: BLE001
+            except (ManifestError, RuntimeError) as exc:
+                # 错误对象中只保留结构化字段，第三方异常文本可能含本机路径或响应内容。
+                error = (
+                    exc
+                    if isinstance(exc, ManifestError)
+                    else ManifestError(
+                        "invalid_wad",
+                        "wad_header",
+                        cause=type(exc).__name__,
+                    )
+                )
                 file_results.append(
                     WADFileDiffEntry(
                         wad_path=wad_path,
                         status="error",
                         section_diffs=tuple(),
                         missing_focused_paths=tuple(),
-                        warning=f"读取 WAD 头失败: {exc}",
+                        warning=f"读取 WAD 头失败（{error.code}）",
+                        failures=(ExtractionFailure.from_error(wad_path, None, error),),
                     )
                 )
                 continue
@@ -361,7 +387,9 @@ def diff_wad_headers(
             )
             has_section_change = any(item.status != "unchanged" for item in section_diffs)
             visible_section_diffs = (
-                section_diffs if include_unchanged else tuple(item for item in section_diffs if item.status != "unchanged")
+                section_diffs
+                if include_unchanged
+                else tuple(item for item in section_diffs if item.status != "unchanged")
             )
             wad_status: WADDiffStatus = "changed" if has_section_change else "unchanged"
             if status == "changed":
@@ -375,9 +403,6 @@ def diff_wad_headers(
                     missing_focused_paths=missing_focused_paths,
                 )
             )
-    finally:
-        old_extractor.close()
-        new_extractor.close()
 
     status_counts = _count_wad_status(file_results)
     summary = WADHeaderDiffSummary(
@@ -406,30 +431,47 @@ def _resolve_manifest_inputs(
     old_manifest: ManifestInput | None,
     new_manifest: ManifestInput | None,
     manifest_report: ManifestDiffReport | None,
-) -> tuple[PatcherManifest, PatcherManifest]:
-    """解析 WAD diff 所需的 Manifest 实例."""
-    if old_manifest is not None or new_manifest is not None:
-        if old_manifest is None or new_manifest is None:
-            raise ValueError("old_manifest/new_manifest 需同时提供，或都不提供并改为传入 manifest_report。")
-        return _ensure_manifest(old_manifest), _ensure_manifest(new_manifest)
-
-    if manifest_report is None:
-        raise ValueError("必须提供 old_manifest/new_manifest，或传入可复用上下文的 manifest_report。")
-
+    stack: ExitStack | None = None,
+) -> tuple[Manifest, Manifest]:
+    """复用报告的清单，显式传入时校验两侧版本；回填步骤只借用本次打开的清单."""
     old_cached = getattr(manifest_report, "_old_manifest_obj", None)
     new_cached = getattr(manifest_report, "_new_manifest_obj", None)
-    if isinstance(old_cached, PatcherManifest) and isinstance(new_cached, PatcherManifest):
-        return old_cached, new_cached
-    raise ValueError(
-        "manifest_report 中没有可复用的 Manifest 上下文。"
-        "请显式传入 old_manifest/new_manifest，或使用同进程内刚调用 diff_manifests 返回的报告对象。"
-    )
+    if old_manifest is None and new_manifest is None:
+        if isinstance(old_cached, Manifest) and isinstance(new_cached, Manifest):
+            return old_cached, new_cached
+        if manifest_report is None:
+            raise ValueError("必须提供 old_manifest/new_manifest，或传入可复用上下文的 manifest_report。")
+        raise ValueError("报告中没有可复用的 Manifest 上下文，请显式传入 old_manifest/new_manifest。")
+    if old_manifest is None or new_manifest is None:
+        raise ValueError("old_manifest/new_manifest 需同时提供。")
+
+    # 第二份清单打开失败或版本不符时，先释放本次创建的清单，绝不关闭调用方的实例。
+    with ExitStack() as opened:
+
+        def open_version(source: ManifestInput, cached: Manifest | None) -> Manifest:
+            """在读任何 Bundle 前拒绝已知的跨版本输入."""
+            if not isinstance(source, Manifest):
+                expected = cached.manifest_id if cached is not None else expected_manifest_id(source)
+                return opened.enter_context(Manifest(source, expected_id=expected))
+            manifest = source
+            if cached is not None and manifest.manifest_id != cached.manifest_id:
+                raise ManifestError(
+                    "version_mismatch", "wad_lookup", expected=cached.manifest_id, actual=manifest.manifest_id
+                )
+            return manifest
+
+        old, new = open_version(old_manifest, old_cached), open_version(new_manifest, new_cached)
+        # 目录比较会把清单附在返回的报告上；仅做回填时在外层上下文结束后释放。
+        owned = opened.pop_all()
+        if stack is not None:
+            stack.enter_context(owned)
+        return old, new
 
 
 def _build_wad_path_status(
     *,
-    old_wads: Mapping[str, PatcherFile],
-    new_wads: Mapping[str, PatcherFile],
+    old_wads: Mapping[str, File],
+    new_wads: Mapping[str, File],
     hash_type_mismatch_mode: HashTypeMismatchMode,
 ) -> dict[str, ManifestDiffStatus]:
     """按路径计算 WAD 文件级状态，用于控制后续头部 diff 输出."""
@@ -457,6 +499,7 @@ def _select_focus_inner_paths(
     wad_path: str,
     inner_paths: Mapping[str, Iterable[str]] | Iterable[str] | None,
 ) -> tuple[str, ...]:
+    """取当前 WAD 的聚焦路径，支持统一列表及按 WAD 分组输入."""
     if inner_paths is None:
         return tuple()
     if isinstance(inner_paths, Mapping):
@@ -472,6 +515,7 @@ def _select_focus_inner_paths(
 
 
 def _normalize_paths(paths: Iterable[str]) -> list[str]:
+    """按大小写无关的路径去重，保留首个请求的原始拼写."""
     normalized: list[str] = []
     seen: set[str] = set()
     for path in paths:
@@ -489,24 +533,23 @@ def _normalize_paths(paths: Iterable[str]) -> list[str]:
 
 
 def _resolve_path_hash(header: Any, inner_path: str) -> int:
-    version_hash_func = getattr(header, "_get_hash_for_path", None)
-    if callable(version_hash_func):
-        return int(version_hash_func(inner_path))
-    fallback_hash_func = getattr(type(header), "get_hash", None)
-    if callable(fallback_hash_func):
-        return int(fallback_hash_func(inner_path))
-    raise ValueError(f"当前 WAD 头对象不支持路径哈希计算: {type(header)!r}")
+    """使用目录公开的路径哈希规则，禁止跨版本猜测."""
+    hash_func = getattr(header, "get_hash", None)
+    if not callable(hash_func):
+        raise ValueError("当前 WAD 头对象不支持路径哈希计算")
+    return int(hash_func(inner_path))
 
 
 def _build_wad_section_map(
     header: Any,
     focus_hashes: set[int] | None = None,
 ) -> dict[int, tuple[WADSectionSignature, ...]]:
+    """依路径哈希分组，同哈希的所有记录作为多重集合逐一比较."""
     section_index: dict[int, list[WADSectionSignature]] = {}
-    for section in getattr(header, "files", ()):
-        signature = WADSectionSignature.from_section(section)
-        if focus_hashes is not None and signature.path_hash not in focus_hashes:
+    for section in header.files:
+        if focus_hashes is not None and section.path_hash not in focus_hashes:
             continue
+        signature = WADSectionSignature.from_section(section)
         section_index.setdefault(signature.path_hash, []).append(signature)
 
     normalized: dict[int, tuple[WADSectionSignature, ...]] = {}
@@ -521,31 +564,17 @@ def _diff_wad_sections(
     new_header: Any,
     focus_paths: Sequence[str],
 ) -> tuple[tuple[WADSectionDiffEntry, ...], tuple[str, ...]]:
-    focus_hashes: set[int] | None = None
-    missing_focus_paths: list[str] = []
-
-    if focus_paths:
-        focus_hashes = set()
-        for path in focus_paths:
-            old_hash = _resolve_path_hash(old_header, path)
-            new_hash = _resolve_path_hash(new_header, path)
-            focus_hashes.add(old_hash)
-            focus_hashes.add(new_hash)
-
+    """根据两个归档各自的路径规则，比较完整目录或受关注的哈希集合."""
+    focus = {
+        path: {_resolve_path_hash(old_header, path), _resolve_path_hash(new_header, path)}
+        for path in focus_paths
+    }
+    focus_hashes = {key for keys in focus.values() for key in keys} if focus else None
     old_index = _build_wad_section_map(old_header, focus_hashes=focus_hashes)
     new_index = _build_wad_section_map(new_header, focus_hashes=focus_hashes)
-
-    if focus_paths:
-        for path in focus_paths:
-            old_hash = _resolve_path_hash(old_header, path)
-            new_hash = _resolve_path_hash(new_header, path)
-            if (
-                old_hash not in old_index
-                and old_hash not in new_index
-                and new_hash not in old_index
-                and new_hash not in new_index
-            ):
-                missing_focus_paths.append(path)
+    missing_focus_paths = [
+        path for path, keys in focus.items() if keys.isdisjoint(old_index) and keys.isdisjoint(new_index)
+    ]
 
     diffs: list[WADSectionDiffEntry] = []
     for path_hash in sorted(set(old_index) | set(new_index)):
@@ -571,16 +600,11 @@ def _diff_wad_sections(
 
 
 def _count_wad_status(entries: Sequence[WADFileDiffEntry]) -> dict[str, int]:
+    """按可见差异条目统计各状态数量."""
     counts = {"added": 0, "removed": 0, "changed": 0, "unchanged": 0, "error": 0}
     for entry in entries:
         counts[entry.status] += 1
     return counts
-
-
-def _as_optional_int(value: Any) -> int | None:
-    if value is None:
-        return None
-    return int(value)
 
 
 def attach_wad_sections_to_manifest_report(
@@ -588,7 +612,15 @@ def attach_wad_sections_to_manifest_report(
     manifest_report: ManifestDiffReport,
     wad_files: Sequence[WADFileDiffEntry],
 ) -> ManifestDiffReport:
-    """将 WAD section_diffs 附加到对应的 ManifestDiffEntry."""
+    """把 WAD 目录差异附加到清单文件条目.
+
+    Args:
+        manifest_report: 已完成的清单差异。
+        wad_files: 待关联的目标 WAD 集合。
+
+    Returns:
+        含目录差异且可继续回填的清单报告。
+    """
     wad_index = {item.wad_path.lower(): item for item in wad_files}
     if not wad_index:
         return manifest_report
@@ -596,7 +628,9 @@ def attach_wad_sections_to_manifest_report(
     added_entries, added_changed = _attach_entries_with_wad_sections(manifest_report.added, wad_index)
     removed_entries, removed_changed = _attach_entries_with_wad_sections(manifest_report.removed, wad_index)
     changed_entries, changed_changed = _attach_entries_with_wad_sections(manifest_report.changed, wad_index)
-    unchanged_entries, unchanged_changed = _attach_entries_with_wad_sections(manifest_report.unchanged, wad_index)
+    unchanged_entries, unchanged_changed = _attach_entries_with_wad_sections(
+        manifest_report.unchanged, wad_index
+    )
 
     if not any((added_changed, removed_changed, changed_changed, unchanged_changed)):
         return manifest_report
@@ -645,8 +679,8 @@ def _copy_manifest_runtime_context(
     """复制 Manifest 运行时上下文，保持后续流程可复用缓存对象."""
     old_manifest_obj = getattr(source, "_old_manifest_obj", None)
     new_manifest_obj = getattr(source, "_new_manifest_obj", None)
-    object.__setattr__(target, "_old_manifest_obj", old_manifest_obj)
-    object.__setattr__(target, "_new_manifest_obj", new_manifest_obj)
+    if old_manifest_obj is not None and new_manifest_obj is not None:
+        _attach_manifest_runtime_context(target, old_manifest_obj, new_manifest_obj)
 
 
 def _normalize_manifest_report_mode(mode: ManifestReportRenderMode) -> ManifestReportRenderMode:

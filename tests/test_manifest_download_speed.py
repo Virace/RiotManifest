@@ -1,16 +1,22 @@
+"""可选的真实清单下载压力测试."""
+
 import asyncio
 import os
 import tempfile
 import time
+from pathlib import Path
 
 import pytest
 
-from riotmanifest.game import LeagueManifestResolver
-from riotmanifest.manifest import PatcherFile, PatcherManifest
+from riotmanifest import File, Manifest
+from riotmanifest.downloader import plan_download
+from riotmanifest.game import LeagueManifestResolver, ManifestRef
+from riotmanifest.game.metadata import version_key
 from riotmanifest.utils.http_client import HttpClientError
 
 
 def _env_int(name: str, default: int) -> int:
+    """读取整数压力参数，空值使用调用方提供的默认值."""
     value = os.getenv(name)
     if not value:
         return default
@@ -18,6 +24,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _env_float(name: str, default: float) -> float:
+    """读取浮点压力参数，空值使用调用方提供的默认值."""
     value = os.getenv(name)
     if not value:
         return default
@@ -25,30 +32,29 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _pick_files(
-    files: list[PatcherFile],
+    files: list[File],
     suffix: str,
     target_bytes: int,
     max_files: int,
     min_file_bytes: int,
     max_file_bytes: int,
     prefer_many_files: bool,
-) -> tuple[list[PatcherFile], int]:
+) -> tuple[list[File], int]:
+    """按体积和数量选择压力样本，返回目标及预计展开字节数."""
     suffix = suffix.lower()
 
     # 优先压测 .wad.client 文件
     candidates = [
         f
         for f in files
-        if not f.link
-        and f.name.lower().endswith(suffix)
-        and min_file_bytes <= f.size <= max_file_bytes
+        if not f.link and f.name.lower().endswith(suffix) and min_file_bytes <= f.size <= max_file_bytes
     ]
 
     # prefer_many_files=True 时优先小文件以增加样本文件数；
     # 否则优先大文件以更快达到目标流量。
     candidates.sort(key=lambda f: f.size, reverse=not prefer_many_files)
 
-    selected: list[PatcherFile] = []
+    selected: list[File] = []
     total = 0
     for file in candidates:
         if len(selected) >= max_files:
@@ -61,7 +67,9 @@ def _pick_files(
     # 如果严格过滤不足，放宽大小范围但仍保持后缀
     if total < target_bytes:
         relaxed = [
-            f for f in files if not f.link and f.name.lower().endswith(suffix) and f not in selected and f.size > 0
+            f
+            for f in files
+            if not f.link and f.name.lower().endswith(suffix) and f not in selected and f.size > 0
         ]
         relaxed.sort(key=lambda f: f.size, reverse=not prefer_many_files)
         for file in relaxed:
@@ -75,15 +83,19 @@ def _pick_files(
     return selected, total
 
 
-def _load_latest_game_with_retry(region: str, retries: int, retry_delay_sec: float) -> dict:
+def _load_latest_game_with_retry(region: str, retries: int, retry_delay_sec: float) -> ManifestRef:
+    """只查 GAME 元数据并取版本号最大的候选，避免额外下载 LCU."""
     last_error = None
     for attempt in range(retries):
         try:
             rgd = LeagueManifestResolver()
             rgd.load_game_data(regions=[region])
-            latest = rgd.latest_game(region)
-            if latest:
-                return latest
+            candidates = rgd.list_game_candidates(region)
+            if candidates:
+                return max(
+                    candidates,
+                    key=lambda item: version_key(item.version.normalized_build if item.version else ""),
+                )
             last_error = RuntimeError(f"未获取到区域 {region} 的最新 GAME 清单")
         except HttpClientError as exc:
             last_error = exc
@@ -95,7 +107,7 @@ def _load_latest_game_with_retry(region: str, retries: int, retry_delay_sec: flo
 
 
 @pytest.mark.integration
-def test_game_manifest_overall_download_speed():
+def test_game_manifest_overall_download_speed() -> None:
     """真实清单压力测速（网络集成测试，pytest 版本）.
 
     运行开关：
@@ -135,16 +147,12 @@ def test_game_manifest_overall_download_speed():
         retry_delay_sec=meta_retry_delay_sec,
     )
 
-    manifest_url = latest["url"]
-    game_version = latest["version"]
+    game_version = latest.version.display_version if latest.version else ""
 
-    with tempfile.TemporaryDirectory(prefix="riotmanifest_perf_") as out_dir:
-        manifest = PatcherManifest(
-            file=manifest_url,
-            path=out_dir,
-            concurrency_limit=concurrency,
-        )
-
+    with (
+        tempfile.TemporaryDirectory(prefix="riotmanifest_perf_") as out_dir,
+        Manifest(latest.url, concurrency=concurrency) as manifest,
+    ):
         # 优先使用 README 推荐的语言+后缀过滤方式进行样本挑选
         filtered = list(manifest.filter_files(flag="zh_CN", pattern="wad.client"))
         candidate_files = filtered if filtered else list(manifest.files.values())
@@ -164,12 +172,7 @@ def test_game_manifest_overall_download_speed():
         assert planned_bytes > 0, "计划下载字节数为 0"
 
         start = time.perf_counter()
-        results = asyncio.run(
-            manifest.download_files_concurrently(
-                selected,
-                concurrency_limit=concurrency,
-            )
-        )
+        results = asyncio.run(manifest.download(selected, out_dir))
         elapsed = time.perf_counter() - start
 
         assert len(results) == len(selected), "返回结果数量与待下载文件数量不一致"
@@ -177,9 +180,9 @@ def test_game_manifest_overall_download_speed():
 
         downloaded_bytes = 0
         for file in selected:
-            output = os.path.join(out_dir, file.name)
-            assert os.path.isfile(output), f"文件不存在: {file.name}"
-            size = os.path.getsize(output)
+            output = Path(out_dir) / file.name
+            assert output.is_file(), f"文件不存在: {file.name}"
+            size = output.stat().st_size
             assert size == file.size, f"文件大小不匹配: {file.name}"
             downloaded_bytes += size
 
@@ -187,23 +190,22 @@ def test_game_manifest_overall_download_speed():
         planned_mb = planned_bytes / (1024 * 1024)
         mbps = downloaded_mb / max(elapsed, 1e-9)
 
-        jobs = manifest.downloader.build_bundle_jobs(selected)
-        unique_bundles = len({job.bundle_id for job in jobs})
-        total_ranges = sum(len(job.ranges) for job in jobs)
-        unique_chunks = sum(
-            len(tasks) for tasks in manifest.downloader.build_global_task_map(selected).values()
-        )
+        plan = plan_download(manifest, selected)
+        jobs = [plan.job(index) for index in range(plan.job_count)]
+        unique_bundles = len({bundle for bundle, _, _, _ in jobs})
+        total_ranges = sum(len(ranges) for _, _, ranges, _ in jobs)
+        unique_chunks = plan.chunk_count
 
         print(
-                "\n[PERF] "
-                f"region={region} version={game_version} suffix={suffix}\n"
-                f"[PERF] manifest={manifest_url}\n"
-                f"[PERF] files={len(selected)} planned={planned_mb:.2f}MB downloaded={downloaded_mb:.2f}MB "
-                f"elapsed={elapsed:.3f}s throughput={mbps:.2f}MB/s concurrency={concurrency} "
-                f"pick_mode={pick_mode} candidates={len(candidate_files)} filtered_zh_cn={len(filtered)}\n"
-                f"[PERF] jobs={len(jobs)} unique_bundles={unique_bundles} ranges={total_ranges} "
-                f"unique_chunks={unique_chunks}"
-            )
+            "\n[PERF] "
+            f"region={region} version={game_version} suffix={suffix}\n"
+            f"[PERF] manifest={manifest.manifest_id:016X}\n"
+            f"[PERF] files={len(selected)} planned={planned_mb:.2f}MB downloaded={downloaded_mb:.2f}MB "
+            f"elapsed={elapsed:.3f}s throughput={mbps:.2f}MB/s concurrency={concurrency} "
+            f"pick_mode={pick_mode} candidates={len(candidate_files)} filtered_zh_cn={len(filtered)}\n"
+            f"[PERF] jobs={len(jobs)} unique_bundles={unique_bundles} ranges={total_ranges} "
+            f"unique_chunks={unique_chunks}"
+        )
 
         assert mbps > 0.0, "测速结果无效，吞吐率为 0"
         assert mbps >= min_mbps, f"吞吐率低于阈值: {mbps:.2f}MB/s < {min_mbps:.2f}MB/s"

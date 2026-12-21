@@ -10,15 +10,26 @@ from urllib3 import exceptions as urllib3_exceptions
 from urllib3.util import Timeout
 
 DEFAULT_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
 )
 
 
 class HttpClientError(Exception):
     """HTTP 客户端通用异常."""
 
-    pass
+    def __init__(self, message: str, *, status: int | None = None, retryable: bool = False, reason: str | None = None) -> None:
+        """保留可转给上层的状态和异常类型.
+
+        Args:
+            message: 不含请求地址和响应正文的简短说明。
+            status: 收到的 HTTP 状态码。
+            retryable: 是否允许上层重试。
+            reason: 已脱敏的异常类型。
+        """
+        super().__init__(message)
+        self.status = status
+        self.retryable = retryable
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -94,10 +105,20 @@ class HttpClient:
                 preload_content=True,
             )
         except urllib3_exceptions.HTTPError as exc:
-            raise HttpClientError(f"HTTP 请求失败: {url}") from exc
+            kind = type(exc).__name__
+            raise HttpClientError(
+                f"HTTP 请求失败 ({kind})",
+                reason=kind,
+                retryable=not isinstance(exc, (urllib3_exceptions.LocationValueError, urllib3_exceptions.SSLError)),
+            ) from None
 
-        if response.status >= 400:
-            raise HttpClientError(f"HTTP 状态异常: {response.status}, url={url}")
+        if not 200 <= response.status < 300:
+            raise HttpClientError(
+                f"HTTP 状态异常 ({response.status})",
+                status=response.status,
+                reason="http_status",
+                retryable=response.status in {408, 429} or response.status >= 500,
+            )
 
         return HttpResponse(
             status=response.status,

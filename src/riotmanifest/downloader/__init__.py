@@ -1,43 +1,27 @@
-"""下载调度模块导出."""
+"""批量下载计划、进度、结构化失败与多清单调度接口."""
 
-from riotmanifest.downloader.file_pool import FileHandlePool
-from riotmanifest.downloader.scheduler import (
-    BundleJob,
-    ChunkDownloadResult,
-    ChunkEntry,
-    ChunkRange,
+from riotmanifest.downloader.progress import (
+    BundleJobFailure,
+    DownloadBatchError,
     DownloadProgress,
-    DownloadScheduler,
-    GlobalChunkTask,
-    JobGroup,
     ProgressCallback,
-    WriteTarget,
-    iter_chunk_entries,
-    run_job_groups,
+    emit_progress,
 )
-from riotmanifest.downloader.staging import (
-    STAGING_SUFFIX,
-    commit_staging,
-    discard_staging,
-    staging_path,
+from riotmanifest.downloader.scheduler import (
+    JobGroup,
+    download,
+    plan_download,
+    run_job_groups,
 )
 
 __all__ = [
-    "FileHandlePool",
-    "WriteTarget",
-    "GlobalChunkTask",
-    "ChunkDownloadResult",
-    "ChunkEntry",
-    "iter_chunk_entries",
-    "ChunkRange",
-    "BundleJob",
-    "JobGroup",
-    "run_job_groups",
-    "DownloadScheduler",
+    "BundleJobFailure",
+    "DownloadBatchError",
     "DownloadProgress",
+    "JobGroup",
     "ProgressCallback",
-    "STAGING_SUFFIX",
-    "staging_path",
-    "commit_staging",
-    "discard_staging",
+    "download",
+    "emit_progress",
+    "plan_download",
+    "run_job_groups",
 ]

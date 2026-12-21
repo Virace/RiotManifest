@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import json
 from os import PathLike, fspath
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from urllib.parse import urlparse
 
 from riotmanifest.game.factory import (
+    LCU_EXE_PATH,
+    LCU_MACOS_INFO_PLIST_PATH,
     ConsistentGameManifestNotFoundError,
-    LcuVersionUnavailableError,
     LeagueManifestError,
     ManifestRef,
     ResolvedManifestPair,
@@ -19,11 +17,11 @@ from riotmanifest.game.factory import (
     VersionInfo,
     VersionMatchMode,
     _build_game_version_info,
-    _build_lcu_version_info,
     _is_not_newer_than_lcu,
     _LcuVersionResolver,
 )
-from riotmanifest.manifest import PatcherManifest
+from riotmanifest.game.metadata import expected_manifest_id
+from riotmanifest.manifest import Manifest
 
 StrPath = str | PathLike[str]
 
@@ -31,8 +29,6 @@ INSPECTION_REGION = "inspection"
 INSPECTION_SOURCE = "manifest_inspector"
 GAME_CONTENT_METADATA_PATH = "content-metadata.json"
 GAME_EXE_PATH = "League of Legends.exe"
-LCU_EXE_PATH = "LeagueClient.exe"
-LCU_MACOS_INFO_PLIST_PATH = "Contents/LoL/LeagueClient.app/Contents/Info.plist"
 
 
 class ManifestInspectionError(LeagueManifestError):
@@ -83,25 +79,28 @@ class LeagueManifestInspector:
             source: manifest 本地路径或远程 URL。
 
         Returns:
-            携带类型与版本信息的 manifest 引用。
+            携带类型与版本信息的 manifest 引用，标识取自 RMAN 头。
+
+        Raises:
+            ManifestInspectionError: 清单类型互相冲突或版本数据损坏。
         """
         source_ref = fspath(source)
-        with TemporaryDirectory(prefix="riotmanifest_inspect_") as temp_dir_str:
-            temp_dir = Path(temp_dir_str)
-            manifest = PatcherManifest(file=source_ref, path=temp_dir_str)
+        with Manifest(source_ref, expected_id=expected_manifest_id(source_ref)) as manifest:
             artifact_group = self._detect_artifact_group(manifest)
-            version = self._resolve_version(
-                manifest=manifest,
-                artifact_group=artifact_group,
-                temp_dir=temp_dir,
-            )
+            manifest_id = f"{manifest.manifest_id:016X}"
+            if artifact_group == "lcu":
+                version = self._lcu_version_resolver._resolve_from_manifest(manifest)
+            elif artifact_group == "game":
+                version = self._resolve_game_version(manifest)
+            else:
+                version = None
 
         return ManifestRef(
             artifact_group=artifact_group,
             region=INSPECTION_REGION,
             source=INSPECTION_SOURCE,
             url=source_ref,
-            manifest_id=_extract_manifest_id_from_source(source_ref),
+            manifest_id=manifest_id,
             version=version,
         )
 
@@ -191,7 +190,7 @@ class LeagueManifestInspector:
         )
 
     @staticmethod
-    def _detect_artifact_group(manifest: PatcherManifest) -> str:
+    def _detect_artifact_group(manifest: Manifest) -> str:
         """根据强特征文件判断 manifest 类型."""
         has_game_markers = any(
             path in manifest.files
@@ -215,70 +214,16 @@ class LeagueManifestInspector:
             return "lcu"
         return "unknown"
 
-    def _resolve_version(
-        self,
-        *,
-        manifest: PatcherManifest,
-        artifact_group: str,
-        temp_dir: Path,
-    ) -> VersionInfo | None:
-        """按识别出的类型提取版本."""
-        if artifact_group == "game":
-            return self._resolve_game_version(manifest=manifest, temp_dir=temp_dir)
-        if artifact_group == "lcu":
-            return self._resolve_lcu_version(manifest=manifest, temp_dir=temp_dir)
-        return None
-
-    def _resolve_game_version(
-        self,
-        *,
-        manifest: PatcherManifest,
-        temp_dir: Path,
-    ) -> VersionInfo:
-        """提取 GAME manifest 的版本信息."""
+    def _resolve_game_version(self, manifest: Manifest) -> VersionInfo:
+        """优先读取小型元数据文件，旧版清单回退到游戏 PE 的版本资源."""
         if GAME_CONTENT_METADATA_PATH in manifest.files:
-            payload = _download_manifest_payload(
-                manifest=manifest,
-                file_path=GAME_CONTENT_METADATA_PATH,
-                temp_dir=temp_dir,
+            with manifest.open(GAME_CONTENT_METADATA_PATH) as source:
+                return _build_game_version_info(_extract_game_version_from_metadata(source.read()))
+        if GAME_EXE_PATH not in manifest.files:
+            raise ManifestInspectionError(
+                f"清单 {manifest.manifest_id:016X} 中不存在目标文件 {GAME_EXE_PATH}"
             )
-            version = _extract_game_version_from_metadata(payload)
-            return _build_game_version_info(version)
-
-        payload = _download_manifest_payload(
-            manifest=manifest,
-            file_path=GAME_EXE_PATH,
-            temp_dir=temp_dir,
-        )
-        exe_version = self._lcu_version_resolver._extract_windows_version(payload)
-        return _build_lcu_version_info(exe_version)
-
-    def _resolve_lcu_version(
-        self,
-        *,
-        manifest: PatcherManifest,
-        temp_dir: Path,
-    ) -> VersionInfo:
-        """提取 LCU manifest 的版本信息."""
-        if LCU_EXE_PATH in manifest.files:
-            payload = _download_manifest_payload(
-                manifest=manifest,
-                file_path=LCU_EXE_PATH,
-                temp_dir=temp_dir,
-            )
-            exe_version = self._lcu_version_resolver._extract_windows_version(payload)
-            return _build_lcu_version_info(exe_version)
-
-        if LCU_MACOS_INFO_PLIST_PATH in manifest.files:
-            payload = _download_manifest_payload(
-                manifest=manifest,
-                file_path=LCU_MACOS_INFO_PLIST_PATH,
-                temp_dir=temp_dir,
-            )
-            exe_version = self._lcu_version_resolver._extract_macos_version(payload)
-            return _build_lcu_version_info(exe_version)
-
-        raise LcuVersionUnavailableError(f"manifest {manifest.file} 中不存在可用的 LCU 版本载体")
+        return self._lcu_version_resolver._read_windows_version(manifest, GAME_EXE_PATH)
 
     @staticmethod
     def _split_pair(inspected: list[ManifestRef]) -> tuple[ManifestRef, ManifestRef]:
@@ -322,46 +267,21 @@ def _build_live_manifest_pair(
     )
 
 
-def _download_manifest_payload(
-    *,
-    manifest: PatcherManifest,
-    file_path: str,
-    temp_dir: Path,
-) -> bytes:
-    """下载 manifest 内指定文件并返回字节内容."""
-    target_file = manifest.files.get(file_path)
-    if target_file is None:
-        raise ManifestInspectionError(f"manifest {manifest.file} 中不存在目标文件: {file_path}")
-    return _LcuVersionResolver._download_manifest_file(
-        manifest=manifest,
-        target_file=target_file,
-        temp_dir=temp_dir,
-    )
-
-
 def _extract_game_version_from_metadata(payload: bytes) -> str:
     """从 `content-metadata.json` 中提取 GAME 版本."""
     try:
         content = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ManifestInspectionError("无法解析 content-metadata.json") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ManifestInspectionError("无法解析 content-metadata.json") from None
 
-    version = content.get("version")
+    version = content.get("version") if isinstance(content, dict) else None
     if not isinstance(version, str) or not version:
         raise ManifestInspectionError("content-metadata.json 缺少有效的 version 字段")
     return version
 
 
-def _extract_manifest_id_from_source(source: str) -> str:
-    """从本地路径或 URL 中提取 manifest_id."""
-    parsed = urlparse(source)
-    if parsed.scheme and parsed.netloc:
-        return parsed.path.rsplit("/", maxsplit=1)[-1].removesuffix(".manifest")
-    return Path(source).name.removesuffix(".manifest")
-
-
 def _require_manifest_version(manifest: ManifestRef) -> VersionInfo:
     """确保 manifest 已携带版本信息."""
     if manifest.version is None:
-        raise ManifestInspectionError(f"manifest {manifest.url} 未携带可用版本信息")
+        raise ManifestInspectionError(f"清单 {manifest.manifest_id} 未携带可用版本信息")
     return manifest.version

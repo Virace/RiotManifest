@@ -1,32 +1,33 @@
 [project]
 name = "riotmanifest"
-version = "2.10.7"
-description = "Riot manifest parsing, concurrent downloader, and manifest/WAD diff toolkit."
+version = "3.0.0.dev0"
+description = "Read, verify, download and update Riot Manifest files using a native Rust index."
 authors = [
     { name = "Virace", email = "Virace@aliyun.com" }
 ]
 dependencies = [
-    "loguru>=0.8.0",
-    "pyzstd>=0.19.1",
     "aiohttp>=3.14.5",
     "urllib3>=2.8.0",
-    "blake3>=1.0.10",
-    "league-tools>=1.2.2",
 ]
 readme = "README.md"
 license = "GPL-3.0-only"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt"]
 requires-python = ">= 3.10"
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
-    "Operating System :: OS Independent",
+    "Programming Language :: Rust",
 ]
 
 [project.optional-dependencies]
+wad = [
+    "league-tools>=2.3.0,<3",
+]
 edge = [
     "dnspython>=2.8",
 ]
@@ -38,35 +39,42 @@ Documentation = "https://github.com/Virace/RiotManifest/blob/main/docs/API.md"
 Issues = "https://github.com/Virace/RiotManifest/issues"
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.12.6,<2"]
+build-backend = "maturin"
 
 [tool.uv]
 managed = true
-# zstd 1.5.7.3 已被 PyPI 撤回（yanked: buggy - not thread safe），
-# 经 league-tools 传递引入，锁定在上一个可用版本。
-constraint-dependencies = ["zstd==1.5.7.2"]
-
-[tool.hatch.metadata]
-allow-direct-references = true
-
-[tool.hatch.build]
-ignore-vcs = true
-
-[tool.hatch.build.targets.wheel]
-packages = ["src/riotmanifest"]
-
-[tool.hatch.build.targets.sdist]
-only-include = [
-    "src",
-    "pyproject.toml",
-    "README.md",
-    "LICENSE",
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    # Windows 下 uv 0.14.0 混用 crates/*/Cargo.toml 和源码通配符会漏掉源码更新。
+    { file = "crates/rman-core/Cargo.toml" },
+    { file = "crates/rman-native/Cargo.toml" },
+    { file = "crates/rman-python/Cargo.toml" },
+    { file = "crates/rman-wasm/Cargo.toml" },
+    { file = "crates/rman-core/src/**/*.rs" },
+    { file = "crates/rman-native/src/**/*.rs" },
+    { file = "crates/rman-python/src/**/*.rs" },
 ]
-exclude = [".gitignore"]
+
+[tool.maturin]
+manifest-path = "crates/rman-python/Cargo.toml"
+module-name = "riotmanifest._native"
+python-source = "src"
+locked = true
+include = [
+    # locked 已自动收录 Cargo.lock。仅为解析工作区保留 Wasm 成员，不向 wheel 链接它。
+    { path = "crates/rman-wasm/Cargo.toml", format = "sdist" },
+    { path = "crates/rman-wasm/src/**/*.rs", format = "sdist" },
+]
 
 [dependency-groups]
 dev = [
+    "flatbuffers>=26.12.11",
+    "blake3>=1.0.10",
+    "backports-zstd>=1.3.0; python_version < '3.14'",
+    "maturin>=1.12.6,<2",
     "pytest>=9.0.2",
     "pytest-cov>=7.0.0",
     "ruff>=0.15.4",
@@ -81,7 +89,7 @@ markers = [
 
 [tool.ruff]
 line-length = 130
-target-version = "py311"
+target-version = "py310"
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "D"]
 [tool.ruff.lint.pydocstyle]

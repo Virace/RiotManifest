@@ -1,159 +1,95 @@
-"""staging 临时文件写盘与原子替换单测."""
+"""验证批量写盘只替换成功目标，失败或取消时保留原件."""
 
 import asyncio
-import os
-import types
+import threading
 from pathlib import Path
 
-from riotmanifest.core.chunk_hash import HASH_TYPE_SHA256
-from riotmanifest.downloader import (
-    BundleJob,
-    ChunkRange,
-    DownloadScheduler,
-    FileHandlePool,
-)
-from riotmanifest.downloader.staging import (
-    STAGING_SUFFIX,
-    commit_staging,
-    discard_staging,
-    staging_path,
-)
-from riotmanifest.manifest import PatcherBundle, PatcherFile, PatcherManifest
+import pytest
+from rman_sample import build_manifest
+
+from riotmanifest import Manifest, ManifestError
+from riotmanifest.downloader.staging import STAGING_SUFFIX, Staging, safe_output
 
 
-def _make_manifest(path: Path) -> PatcherManifest:
-    manifest = object.__new__(PatcherManifest)
-    manifest.file = "test"
-    manifest.path = str(path)
-    manifest.bundle_url = "https://example.invalid/"
-    manifest.concurrency_limit = 4
-    manifest.gap_tolerance = PatcherManifest.DEFAULT_GAP_TOLERANCE
-    manifest.max_ranges_per_request = PatcherManifest.DEFAULT_MAX_RANGES_PER_REQUEST
-    manifest.max_retries = 1
-    manifest.bundles = []
-    manifest.chunks = {}
-    manifest.flags = {}
-    manifest.files = {}
-    manifest.downloader = DownloadScheduler(manifest)
-    return manifest
-
-
-def _make_file(
-    manifest: PatcherManifest,
-    *,
-    name: str,
-    bundle_id: int,
-    chunk_id: int,
-    chunk_size: int = 4,
-) -> PatcherFile:
-    bundle = PatcherBundle(bundle_id)
-    bundle.add_chunk(chunk_id=chunk_id, size=chunk_size, target_size=chunk_size)
-    return PatcherFile(
-        name=name,
-        size=chunk_size,
-        link="",
-        flags=None,
-        chunks=bundle.chunks,
-        manifest=manifest,
-        chunk_hash_types={chunk_id: HASH_TYPE_SHA256},
-    )
-
-
-def test_commit_replaces_existing(tmp_path: Path):
+def test_commit_replaces_existing_and_preserves_unowned_temporary(tmp_path: Path) -> None:
     target = tmp_path / "a.bin"
     target.write_bytes(b"old-content")
-    Path(staging_path(target)).write_bytes(b"new-content")
-
-    commit_staging(target)
-
+    unrelated = tmp_path / f"a.bin{STAGING_SUFFIX}"
+    unrelated.write_bytes(b"user")
+    with Staging(tmp_path) as pending:
+        path = pending.stage("a.bin", 11)
+        path.write_bytes(b"new-content")
+        pending.commit("a.bin")
     assert target.read_bytes() == b"new-content"
-    assert not os.path.exists(staging_path(target))
+    assert not path.exists()
+    assert unrelated.read_bytes() == b"user"
 
 
-def test_discard_keeps_original(tmp_path: Path):
+def test_discard_keeps_original(tmp_path: Path) -> None:
     target = tmp_path / "a.bin"
     target.write_bytes(b"old-content")
-    Path(staging_path(target)).write_bytes(b"broken")
-
-    discard_staging(target)
-    # 不存在时应静默。
-    discard_staging(target)
-
+    with Staging(tmp_path) as pending:
+        path = pending.stage("a.bin", 6)
+        path.write_bytes(b"broken")
     assert target.read_bytes() == b"old-content"
-    assert not os.path.exists(staging_path(target))
+    assert not path.exists()
 
 
-def test_close_path_allows_replace(tmp_path: Path):
+def test_native_writers_release_before_replace(tmp_path: Path) -> None:
     target = tmp_path / "a.bin"
-    staging = Path(staging_path(target))
-    staging.write_bytes(b"\x00" * 4)
-
-    pool = FileHandlePool(max_handles=4)
-    try:
-        pool.write_at(staging, b"data", 0)
-        pool.close_path(staging)
-        # Windows 下句柄未关闭时 os.replace 会抛 PermissionError。
-        commit_staging(target)
-    finally:
-        pool.close()
-
-    assert target.read_bytes() == b"data"
-
-
-def test_successful_batch_commits_staging(tmp_path: Path):
-    """成功批次应把 staging 原子提交为目标文件（即使目标已存在同大小旧内容）."""
-    manifest = _make_manifest(tmp_path)
-    file = _make_file(manifest, name="a.bin", bundle_id=0x1001, chunk_id=0x2001)
-    output = tmp_path / "a.bin"
-    # 旧内容与目标大小相同：大小相等不代表内容一致，提交后必须被新内容替换。
-    output.write_bytes(b"aaaa")
-
-    async def fake_run_job(self, session, job, file_pool):
-        await asyncio.to_thread(
-            file_pool.write_at,
-            staging_path(manifest.file_output(file)),
-            b"newx",
-            0,
-        )
-
-    manifest.downloader.build_bundle_jobs = types.MethodType(
-        lambda self, files: [BundleJob(bundle_id=0x1001, ranges=[ChunkRange(start=0, end=3, tasks=[])])],
-        manifest.downloader,
-    )
-    manifest.downloader.run_bundle_job_with_retry = types.MethodType(
-        fake_run_job,
-        manifest.downloader,
-    )
-
-    results = asyncio.run(manifest.download_files_concurrently([file]))
-
-    assert results == (True,)
-    assert output.read_bytes() == b"newx"
-    assert not os.path.exists(staging_path(output))
-
-
-def test_interrupted_batch_leaves_target_intact(tmp_path: Path):
-    """失败批次应丢弃 staging，旧文件字节保持原样."""
-    manifest = _make_manifest(tmp_path)
-    file = _make_file(manifest, name="a.bin", bundle_id=0x1001, chunk_id=0x2001)
-    output = tmp_path / "a.bin"
-    output.write_bytes(b"aaaa")
-
-    async def fake_run_job(self, session, job, file_pool):
-        raise OSError("mock failure")
-
-    manifest.downloader.build_bundle_jobs = types.MethodType(
-        lambda self, files: [BundleJob(bundle_id=0x1001, ranges=[ChunkRange(start=0, end=3, tasks=[])])],
-        manifest.downloader,
-    )
-    manifest.downloader.run_bundle_job_with_retry = types.MethodType(
-        fake_run_job,
-        manifest.downloader,
-    )
-
-    results = asyncio.run(manifest.download_files_concurrently([file], raise_on_error=False))
-
-    assert results == (False,)
-    assert output.read_bytes() == b"aaaa"
-    assert not os.path.exists(staging_path(output))
+    target.write_bytes(b"aaaa")
+    raw, bundles = build_manifest({"a.bin": [b"ne", b"wx"]}, chunks_per_bundle=1)
+    with Manifest(raw, range_source=lambda bundle, *_: bundles[bundle]) as manifest:
+        assert asyncio.run(manifest.download(["a.bin"], tmp_path)) == (True,)
+    assert target.read_bytes() == b"newx"
     assert not list(tmp_path.glob(f"*{STAGING_SUFFIX}"))
+
+
+def test_interrupted_batch_leaves_target_intact(tmp_path: Path) -> None:
+    target = tmp_path / "a.bin"
+    target.write_bytes(b"aaaa")
+    raw, _ = build_manifest({"a.bin": [b"newx"]})
+    with Manifest(raw, range_source=lambda *_: b"", max_retries=0) as manifest:
+        assert asyncio.run(manifest.download(["a.bin"], tmp_path, raise_on_error=False)) == (False,)
+    assert target.read_bytes() == b"aaaa"
+    assert not list(tmp_path.glob(f"*{STAGING_SUFFIX}"))
+
+
+def test_cancelled_batch_waits_for_blocking_io_before_cleanup(tmp_path: Path) -> None:
+    target = tmp_path / "a.bin"
+    target.write_bytes(b"aaaa")
+    raw, bundles = build_manifest({"a.bin": [b"newx"]})
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def fetch(*_: int) -> bytes:
+        entered.set()
+        assert release.wait(5)
+        finished.set()
+        return bundles[1]
+
+    async def run() -> None:
+        with Manifest(raw, range_source=fetch) as manifest:
+            task = asyncio.create_task(manifest.download(["a.bin"], tmp_path))
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                task.cancel()
+                await asyncio.sleep(0)
+                assert list(tmp_path.glob(f"*{STAGING_SUFFIX}"))
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert finished.is_set()
+
+    asyncio.run(run())
+    assert target.read_bytes() == b"aaaa"
+    assert not list(tmp_path.glob(f"*{STAGING_SUFFIX}"))
+
+
+@pytest.mark.parametrize(
+    "name", ["../escape.bin", r"sub\..\bad", "x:stream", "C:/abs", "/abs", ".rman/installed.json"]
+)
+def test_manifest_names_cannot_escape_or_replace_update_state(tmp_path: Path, name: str) -> None:
+    with pytest.raises(ManifestError, match="unsafe_path"):
+        safe_output(tmp_path, name)
+    assert not list(tmp_path.iterdir())

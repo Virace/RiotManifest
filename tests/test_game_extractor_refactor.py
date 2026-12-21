@@ -1,10 +1,9 @@
-import re
+import plistlib
 import types
-from pathlib import Path
 
 import pytest
+from rman_sample import build_manifest
 
-from riotmanifest.extractor import WADExtractor
 from riotmanifest.game import (
     ConsistentGameManifestNotFoundError,
     LcuVersionUnavailableError,
@@ -15,45 +14,8 @@ from riotmanifest.game import (
     VersionMatchMode,
 )
 from riotmanifest.game.factory import _build_game_version_info, _build_lcu_version_info
-from riotmanifest.manifest import PatcherBundle, PatcherFile, PatcherManifest
-
-
-def _make_manifest_stub() -> PatcherManifest:
-    manifest = object.__new__(PatcherManifest)
-    manifest.file = "stub.manifest"
-    manifest.path = ""
-    manifest.bundle_url = "https://example.invalid/bundles/"
-    manifest.files = {}
-
-    def _filter_files(self, pattern=None, flag=None):  # pylint: disable=unused-argument
-        if not pattern:
-            return self.files.values()
-        regex = re.compile(pattern, re.I)
-        return filter(lambda file: bool(regex.search(file.name)), self.files.values())
-
-    def _validate_chunk_hash(self, chunk_data, chunk_id, hash_type):  # pylint: disable=unused-argument
-        return None
-
-    manifest.filter_files = types.MethodType(_filter_files, manifest)
-    manifest.validate_chunk_hash = types.MethodType(_validate_chunk_hash, manifest)
-    return manifest
-
-
-def _make_wad_file(manifest: PatcherManifest, name: str = "DATA/FINAL/Test.wad.client") -> PatcherFile:
-    bundle = PatcherBundle(0x1001)
-    bundle.add_chunk(chunk_id=0x2001, size=5, target_size=5)
-    bundle.add_chunk(chunk_id=0x2002, size=5, target_size=5)
-    wad_file = PatcherFile(
-        name=name,
-        size=10,
-        link="",
-        flags=None,
-        chunks=bundle.chunks,
-        manifest=manifest,
-        chunk_hash_types={},
-    )
-    manifest.files[wad_file.name] = wad_file
-    return wad_file
+from riotmanifest.game.metadata import fetch_lcu_data
+from riotmanifest.manifest import Manifest
 
 
 def _make_game_release(version: str, url: str, artifact_type: str = "lol-game-client", platforms=None):
@@ -70,110 +32,6 @@ def _make_game_release(version: str, url: str, artifact_type: str = "lol-game-cl
     }
 
 
-def test_extractor_instances_are_independent():
-    manifest = _make_manifest_stub()
-    first = WADExtractor(manifest)
-    second = WADExtractor(manifest)
-    assert first is not second
-
-
-def test_chunk_cache_lru_eviction():
-    manifest = _make_manifest_stub()
-    extractor = WADExtractor(manifest, cache_max_entries=1, cache_max_bytes=16)
-
-    extractor._cache_put((1, 1), b"first")
-    extractor._cache_put((1, 2), b"second")
-
-    assert extractor._cache_get((1, 1)) is None
-    assert extractor._cache_get((1, 2)) == b"second"
-    assert extractor.cache_stats()["entries"] == 1
-
-
-def test_read_wad_range_cross_chunk(monkeypatch):
-    manifest = _make_manifest_stub()
-    wad_file = _make_wad_file(manifest)
-    extractor = WADExtractor(manifest)
-    payloads = {0x2001: b"ABCDE", 0x2002: b"FGHIJ"}
-
-    def _fake_download(self, _wad_file, chunk):
-        return payloads[chunk.chunk_id]
-
-    monkeypatch.setattr(WADExtractor, "_download_chunk_bytes", _fake_download)
-    assert extractor._read_wad_file_range(wad_file, start=3, length=4) == b"DEFG"
-
-
-def test_extract_files_uses_wad_version_hash(monkeypatch):
-    manifest = _make_manifest_stub()
-    wad_file = _make_wad_file(manifest)
-    extractor = WADExtractor(manifest)
-
-    class _Section:
-        path_hash = 0xAABBCCDD
-        offset = 1
-        compressed_size = 4
-
-    class _FakeHeader:
-        def __init__(self):
-            self.files = [_Section()]
-
-        @staticmethod
-        def _get_hash_for_path(path: str) -> int:
-            if path == "data/champions/test.bin":
-                return 0xAABBCCDD
-            return 0xFFFF
-
-        @staticmethod
-        def extract_by_section(section, file_path, raw=False, data=None):  # pylint: disable=unused-argument
-            return data
-
-    monkeypatch.setattr(WADExtractor, "get_wad_header", lambda self, _wad_file: _FakeHeader())
-    monkeypatch.setattr(
-        WADExtractor,
-        "_read_wad_file_range",
-        lambda self, wad_file, start, length: b"DATA",  # pylint: disable=unused-argument
-    )
-
-    results = extractor.extract_files({wad_file.name: ["data/champions/test.bin", "data/champions/missing.bin"]})
-    assert results[wad_file.name]["data/champions/test.bin"] == b"DATA"
-    assert results[wad_file.name]["data/champions/missing.bin"] is None
-
-
-def test_extract_files_to_disk(tmp_path: Path, monkeypatch):
-    manifest = _make_manifest_stub()
-    wad_file = _make_wad_file(manifest)
-    extractor = WADExtractor(manifest)
-
-    class _Section:
-        path_hash = 0x11
-        offset = 0
-        compressed_size = 3
-
-    class _FakeHeader:
-        def __init__(self):
-            self.files = [_Section()]
-
-        @staticmethod
-        def _get_hash_for_path(path: str) -> int:
-            return 0x11 if path == "a/b/c.bin" else 0x22
-
-        @staticmethod
-        def extract_by_section(section, file_path, raw=False, data=None):  # pylint: disable=unused-argument
-            return data
-
-    monkeypatch.setattr(WADExtractor, "get_wad_header", lambda self, _wad_file: _FakeHeader())
-    monkeypatch.setattr(
-        WADExtractor,
-        "_read_wad_file_range",
-        lambda self, wad_file, start, length: b"BIN",  # pylint: disable=unused-argument
-    )
-
-    outputs = extractor.extract_files_to_disk({wad_file.name: ["a/b/c.bin"]}, output_dir=str(tmp_path))
-    target = outputs[wad_file.name]["a/b/c.bin"]
-    assert target is not None
-    assert Path(target).is_file()
-    assert Path(target).read_bytes() == b"BIN"
-
-
 def test_load_game_data_for_non_default_region(monkeypatch):
     def _fake_http_get_json(url: str):
         assert "version-sets/KR" in url
@@ -188,11 +46,10 @@ def test_load_game_data_for_non_default_region(monkeypatch):
 
     data = LeagueManifestResolver()
     data.load_game_data(regions=["KR"])
-    with pytest.warns(FutureWarning, match="latest_game\\(\\) 已弃用"):
-        latest = data.latest_game("KR")
-    assert latest is not None
-    assert latest["version"] == "14.2.1234501"
-    assert latest["url"] == "https://example.invalid/kr-1421.manifest"
+    latest = data.list_game_candidates("KR")[-1]
+    assert latest.version is not None
+    assert latest.version.normalized_build == "14.2.1234501"
+    assert latest.url == "https://example.invalid/kr-1421.manifest"
 
 
 def test_build_game_extractor_requires_live_region(monkeypatch):
@@ -206,42 +63,32 @@ def test_build_game_extractor_requires_live_region(monkeypatch):
 def test_build_game_extractor_uses_resolved_pair(monkeypatch):
     captured = {}
 
-    class _DummyManifest:
-        def __init__(self, file, path, **kwargs):  # pylint: disable=unused-argument
-            self.file = file
-            self.path = path
-
     class _DummyExtractor:
         def __init__(self, manifest, **kwargs):
             captured["manifest"] = manifest
             captured["kwargs"] = kwargs
 
-    monkeypatch.setattr("riotmanifest.game.factory.PatcherManifest", _DummyManifest)
-    monkeypatch.setattr("riotmanifest.game.factory.WADExtractor", _DummyExtractor)
+    monkeypatch.setattr("riotmanifest.extractor.WADExtractor", _DummyExtractor)
     monkeypatch.setattr(
         LeagueManifestResolver,
         "resolve_manifest_pair",
         lambda self, region, match_mode=VersionMatchMode.IGNORE_REVISION: types.SimpleNamespace(
-            game=types.SimpleNamespace(url="https://example.invalid/euw-live.manifest")
+            game=types.SimpleNamespace(
+                url="https://example.invalid/euw-live.manifest", manifest_id="71598DE0893FA296"
+            )
         ),
     )
 
     data = LeagueManifestResolver()
-    extractor = data.build_game_extractor("EUW", cache_max_entries=64)
+    extractor = data.build_game_extractor("EUW", cache_bytes=64)
     assert isinstance(extractor, _DummyExtractor)
-    assert isinstance(captured["manifest"], _DummyManifest)
-    assert captured["manifest"].file == "https://example.invalid/euw-live.manifest"
-    assert captured["manifest"].path == ""
-    assert captured["kwargs"]["cache_max_entries"] == 64
+    assert captured["manifest"] == "https://example.invalid/euw-live.manifest"
+    assert captured["kwargs"]["cache_bytes"] == 64
+    assert captured["kwargs"]["expected_id"] == 0x71598DE0893FA296
 
 
 def test_load_lcu_and_build_extractor(monkeypatch):
     captured = {}
-
-    class _DummyManifest:
-        def __init__(self, file, path, **kwargs):  # pylint: disable=unused-argument
-            self.file = file
-            self.path = path
 
     class _DummyExtractor:
         def __init__(self, manifest, **kwargs):
@@ -258,7 +105,9 @@ def test_load_lcu_and_build_extractor(monkeypatch):
                             {
                                 "id": "EUW",
                                 "patch_url": "https://example.invalid/lcu-euw.manifest",
-                                "metadata": {"theme_manifest": "https://example.invalid/releases/14.4.1/theme/data"},
+                                "metadata": {
+                                    "theme_manifest": "https://example.invalid/releases/14.4.1/theme/data"
+                                },
                             }
                         ]
                     }
@@ -267,22 +116,17 @@ def test_load_lcu_and_build_extractor(monkeypatch):
         }
 
     monkeypatch.setattr("riotmanifest.game.metadata.http_get_json", _fake_http_get_json)
-    monkeypatch.setattr("riotmanifest.game.factory.PatcherManifest", _DummyManifest)
-    monkeypatch.setattr("riotmanifest.game.factory.WADExtractor", _DummyExtractor)
+    monkeypatch.setattr("riotmanifest.extractor.WADExtractor", _DummyExtractor)
 
     data = LeagueManifestResolver()
     data.load_lcu_data()
-    with pytest.warns(FutureWarning, match="latest_lcu\\(\\) 已弃用"):
-        latest = data.latest_lcu("EUW")
-    assert latest is not None
-    assert latest["version"] == "14.4.1"
+    assert data.get_lcu_manifest("EUW").url == "https://example.invalid/lcu-euw.manifest"
+    assert fetch_lcu_data()["live"]["EUW"]["version_hint"] == "14.4.1"
 
-    extractor = data.build_lcu_extractor("EUW", cache_max_bytes=1024)
+    extractor = data.build_lcu_extractor("EUW", cache_bytes=1024)
     assert isinstance(extractor, _DummyExtractor)
-    assert isinstance(captured["manifest"], _DummyManifest)
-    assert captured["manifest"].file == "https://example.invalid/lcu-euw.manifest"
-    assert captured["manifest"].path == ""
-    assert captured["kwargs"]["cache_max_bytes"] == 1024
+    assert captured["manifest"] == "https://example.invalid/lcu-euw.manifest"
+    assert captured["kwargs"]["cache_bytes"] == 1024
 
 
 def test_resolve_manifest_pair_prefers_exact_build(monkeypatch):
@@ -759,7 +603,13 @@ def test_resolve_manifest_pair_strict_raises_without_exact_match(monkeypatch):
 
 
 def test_extract_windows_version_from_utf16_payload():
-    payload = b"prefix" + "FileVersion".encode("utf-16le") + b"\x00\x00" + "16.5.751.1533".encode("utf-16le") + b"suffix"
+    payload = (
+        b"prefix"
+        + "FileVersion".encode("utf-16le")
+        + b"\x00\x00"
+        + "16.5.751.1533".encode("utf-16le")
+        + b"suffix"
+    )
 
     assert LeagueManifestResolver()._lcu_version_resolver._extract_windows_version(payload) == "16.5.751.1533"
 
@@ -808,92 +658,61 @@ def test_resolved_version_supports_multiple_display_modes():
     assert str(resolved.with_display_mode(VersionDisplayMode.GAME)) == "16.5.7511533"
 
 
+def _version_manifest(files: dict[str, list[bytes]], *, expected_id: int | None = None) -> Manifest:
+    raw, bundles = build_manifest(files)
+    return Manifest(
+        raw,
+        expected_id=expected_id,
+        range_source=lambda bundle_id, offset, length: bundles[bundle_id][offset : offset + length],
+    )
+
+
 def test_lcu_version_resolver_caches_by_manifest_url(monkeypatch: pytest.MonkeyPatch) -> None:
     import riotmanifest.game.factory as game_factory
 
-    calls = {"count": 0}
+    requests = []
+    url = "https://example.invalid/lcu.manifest"
 
-    class _DummyManifest:
-        def __init__(self, file: str, path: str) -> None:
-            self.file = file
-            self.path = path
-            self.files = {}
+    def open_manifest(source: str, *, expected_id: int | None) -> Manifest:
+        requests.append(source)
+        payload = "ProductVersion\x00\x0016.5.751.8496".encode("utf-16le")
+        return _version_manifest({"LeagueClient.exe": [payload]}, expected_id=expected_id)
 
-    def _fake_resolve_from_manifest(self, manifest, temp_dir: Path):
-        calls["count"] += 1
-        assert manifest.file == "https://example.invalid/lcu.manifest"
-        assert temp_dir.exists()
-        return VersionInfo(
-            normalized_build="16.5.7518496",
-            patch_version="16.5",
-            exe_version="16.5.751.8496",
-        )
-
-    monkeypatch.setattr(game_factory, "PatcherManifest", _DummyManifest)
-    monkeypatch.setattr(
-        game_factory._LcuVersionResolver,
-        "_resolve_from_manifest",
-        _fake_resolve_from_manifest,
-    )
-
+    monkeypatch.setattr(game_factory, "Manifest", open_manifest)
     resolver = game_factory._LcuVersionResolver()
-    first = resolver.resolve("https://example.invalid/lcu.manifest")
-    second = resolver.resolve("https://example.invalid/lcu.manifest")
+    first = resolver.resolve(url)
+    second = resolver.resolve(url)
 
+    assert first.normalized_build == "16.5.7518496"
     assert first is second
-    assert calls["count"] == 1
+    assert requests == [url]
 
 
-def test_lcu_version_resolver_supports_macos_plist(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_lcu_version_resolver_supports_macos_plist() -> None:
     import riotmanifest.game.factory as game_factory
 
-    resolver = game_factory._LcuVersionResolver()
-    manifest = object.__new__(PatcherManifest)
-    manifest.file = "https://example.invalid/mac.manifest"
-    manifest.files = {
-        "Contents/LoL/LeagueClient.app/Contents/Info.plist": object(),
-    }
-
-    monkeypatch.setattr(
-        game_factory._LcuVersionResolver,
-        "_download_manifest_file",
-        lambda self, manifest, target_file, temp_dir: b"plist_payload",
-    )
-    monkeypatch.setattr(
-        game_factory._LcuVersionResolver,
-        "_extract_macos_version",
-        lambda self, payload: "16.5.751.8496",
-    )
-
-    version = resolver._resolve_from_manifest(manifest=manifest, temp_dir=Path("/tmp"))
+    payload = plistlib.dumps({"CFBundleVersion": "16.5.751.8496"})
+    with _version_manifest({"Contents/LoL/LeagueClient.app/Contents/Info.plist": [payload]}) as manifest:
+        version = game_factory._LcuVersionResolver()._resolve_from_manifest(manifest)
 
     assert version.normalized_build == "16.5.7518496"
     assert version.exe_version == "16.5.751.8496"
 
 
-def test_lcu_version_resolver_requires_precise_version_carrier(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_lcu_version_resolver_requires_precise_version_carrier() -> None:
     import riotmanifest.game.factory as game_factory
 
     resolver = game_factory._LcuVersionResolver()
-    manifest = object.__new__(PatcherManifest)
-    manifest.file = "https://example.invalid/lcu.manifest"
-    manifest.files = {}
-
-    monkeypatch.setattr(
-        game_factory._LcuVersionResolver,
-        "_extract_patch_version_hint",
-        lambda self, manifest, temp_dir: "16.5",
-    )
-    with pytest.raises(LcuVersionUnavailableError, match="只能解析到补丁版本 16.5"):
-        resolver._resolve_from_manifest(manifest=manifest, temp_dir=Path("/tmp"))
-
-    monkeypatch.setattr(
-        game_factory._LcuVersionResolver,
-        "_extract_patch_version_hint",
-        lambda self, manifest, temp_dir: None,
-    )
-    with pytest.raises(LcuVersionUnavailableError, match="不存在可用的 LCU 版本载体"):
-        resolver._resolve_from_manifest(manifest=manifest, temp_dir=Path("/tmp"))
+    with (
+        _version_manifest({"system.yaml": [b"branch: Releases/16.5"]}) as manifest,
+        pytest.raises(LcuVersionUnavailableError, match="只能解析到补丁版本 16.5"),
+    ):
+        resolver._resolve_from_manifest(manifest)
+    with (
+        _version_manifest({"other": [b"payload"]}) as manifest,
+        pytest.raises(LcuVersionUnavailableError, match="不存在可用的 LCU 版本载体"),
+    ):
+        resolver._resolve_from_manifest(manifest)
 
 
 def test_list_game_candidates_requires_game_version_set() -> None:
@@ -919,7 +738,7 @@ def test_list_game_candidates_requires_game_version_set() -> None:
         resolver.list_game_candidates("EUW")
 
 
-def test_latest_game_returns_none_for_versionless_manifest() -> None:
+def test_resolve_manifest_pair_rejects_versionless_candidate(monkeypatch: pytest.MonkeyPatch) -> None:
     import riotmanifest.game.factory as game_factory
 
     resolver = LeagueManifestResolver()
@@ -934,5 +753,18 @@ def test_latest_game_returns_none_for_versionless_manifest() -> None:
         )
     ]
 
-    with pytest.warns(FutureWarning, match=r"latest_game\(\) 已弃用"):
-        assert resolver.latest_game("KR") is None
+    monkeypatch.setattr(
+        resolver,
+        "_resolve_region_record",
+        lambda region: types.SimpleNamespace(
+            canonical_region="KR",
+            manifest_url="https://example.invalid/lcu.manifest",
+            manifest_id="lcu",
+            game_version_set="KR",
+        ),
+    )
+    monkeypatch.setattr(
+        resolver._lcu_version_resolver, "resolve", lambda url: _build_lcu_version_info("14.2.123.4501")
+    )
+    with pytest.raises(ConsistentGameManifestNotFoundError, match="14.2"):
+        resolver.resolve_manifest_pair("KR")

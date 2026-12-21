@@ -2,32 +2,31 @@
 
 from __future__ import annotations
 
-import asyncio
+import logging
 import plistlib
 import re
-import threading
-import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
-from os import PathLike
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from xml.parsers.expat import ExpatError
 
-from loguru import logger
-
-from riotmanifest.extractor import WADExtractor
+from riotmanifest.diagnostics import emit, operation_id
 from riotmanifest.game.metadata import (
-    GAME_URL_TEMPLATE,
-    LCU_URL,
+    expected_manifest_id,
     extract_manifest_id,
     fetch_game_data,
     fetch_lcu_data,
     version_key,
 )
-from riotmanifest.manifest import PatcherManifest
+from riotmanifest.manifest import Manifest
 
-StrPath = str | PathLike[str]
+if TYPE_CHECKING:
+    from riotmanifest.extractor import WADExtractor
+
+LCU_EXE_PATH = "LeagueClient.exe"
+LCU_MACOS_INFO_PLIST_PATH = "Contents/LoL/LeagueClient.app/Contents/Info.plist"
+_VERSION_SCAN_WINDOW = 1024 * 1024
+_VERSION_LABEL_WINDOW = 512
 WINDOWS_VERSION_PATTERN = re.compile(rb"(?:[0-9]\x00)+(?:\.\x00(?:[0-9]\x00)+){3}")
 SYSTEM_BRANCH_PATTERN = re.compile(r"^\s*branch:\s*Releases/(?P<patch>\d+\.\d+)\s*$", re.MULTILINE)
 
@@ -69,7 +68,7 @@ class VersionInfo:
 
     @property
     def display_version(self) -> str:
-        """返回兼容旧接口的默认展示版本号."""
+        """返回来源对应的默认展示版本号."""
         if self.metadata_version is not None:
             return self.metadata_version
         return self.dotted_version
@@ -82,7 +81,7 @@ class ManifestRef:
     artifact_group: str
     region: str
     source: str
-    url: str
+    url: str = field(repr=False)
     manifest_id: str
     version: VersionInfo | None
 
@@ -110,7 +109,14 @@ class ResolvedVersion:
         return self.patch_version
 
     def with_display_mode(self, display_mode: VersionDisplayMode) -> ResolvedVersion:
-        """返回切换显示模式后的新对象."""
+        """切换版本号显示模式.
+
+        Args:
+            display_mode: 输出补丁号、LCU 版本或 GAME 版本。
+
+        Returns:
+            原版本信息采用新显示模式的副本。
+        """
         return ResolvedVersion(
             lcu=self.lcu,
             game=self.game,
@@ -136,10 +142,6 @@ class ResolvedManifestPair:
     candidate_count: int
 
 
-# Compatibility alias; remove in v3.0.0.
-LiveManifestPair = ResolvedManifestPair
-
-
 @dataclass(frozen=True)
 class _RegionConfigRecord:
     """单个用户可见大区对应的底层配置记录."""
@@ -148,7 +150,7 @@ class _RegionConfigRecord:
     patchline: str
     lcu_config_id: str
     launcher_region: str | None
-    manifest_url: str
+    manifest_url: str = field(repr=False)
     manifest_id: str
     version_hint: str | None
     game_version_set: str | None
@@ -157,26 +159,12 @@ class _RegionConfigRecord:
     aliases: tuple[str, ...]
 
 
-# Compatibility alias; remove in v3.0.0.
-_LcuConfigRecord = _RegionConfigRecord
-
-
 class LeagueManifestError(Exception):
     """League manifest 解析相关错误基类."""
 
 
-# Compatibility alias; remove in v3.0.0.
-RiotGameDataError = LeagueManifestError
-
-
 class RegionConfigNotFoundError(LeagueManifestError):
     """目标大区不存在对应客户端配置时抛出."""
-
-
-# Compatibility alias; remove in v3.0.0.
-PatchlineConfigNotFoundError = RegionConfigNotFoundError
-# Compatibility alias; remove in v3.0.0.
-LiveConfigNotFoundError = RegionConfigNotFoundError
 
 
 class LcuVersionUnavailableError(LeagueManifestError):
@@ -187,76 +175,15 @@ class ConsistentGameManifestNotFoundError(LeagueManifestError):
     """无法找到满足匹配规则的 GAME manifest 时抛出."""
 
 
-DEPRECATED_LATEST_API_REMOVE_VERSION = "3.0.0"
-DEPRECATED_RIOT_GAME_DATA_ALIAS_REMOVE_VERSION = "3.0.0"
-
-
-def _warn_deprecated_latest_api(*, owner_name: str, api_name: str, replacement: str) -> None:
-    """发出 latest 兼容接口的弃用提示.
-
-    Args:
-        owner_name: 触发该接口的类名。
-        api_name: 被调用的旧接口名。
-        replacement: 推荐替代调用说明。
-    """
-    warnings.warn(
-        (
-            f"{owner_name}.{api_name}() 已弃用，计划在 v{DEPRECATED_LATEST_API_REMOVE_VERSION} 删除。"
-            f"请改用 {replacement}。"
-        ),
-        FutureWarning,
-        stacklevel=3,
-    )
-
-
-def _warn_deprecated_riot_game_data_alias() -> None:
-    """发出 `RiotGameData` 旧类名的弃用提示."""
-    warnings.warn(
-        (
-            "RiotGameData 已弃用，计划在 "
-            f"v{DEPRECATED_RIOT_GAME_DATA_ALIAS_REMOVE_VERSION} 删除。"
-            "请改用 LeagueManifestResolver。"
-        ),
-        FutureWarning,
-        stacklevel=3,
-    )
-
-
-def _run_coroutine_sync(coroutine: Any) -> Any:
-    """在同步上下文中执行协程，即使当前线程已存在事件循环."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coroutine)
-
-    result: dict[str, Any] = {}
-    error: dict[str, BaseException] = {}
-
-    def _runner() -> None:
-        try:
-            result["value"] = asyncio.run(coroutine)
-        except BaseException as exc:  # noqa: BLE001
-            error["value"] = exc
-
-    thread = threading.Thread(target=_runner, daemon=True)
-    thread.start()
-    thread.join()
-    if "value" in error:
-        raise error["value"]
-    return result.get("value")
-
-
-
-
 def _compact_to_dotted_version(compact_version: str) -> str:
     """把三段紧凑版本号转换为四段点分版本号."""
     parts = compact_version.split(".")
     if len(parts) != 3 or not all(part.isdigit() for part in parts):
-        raise ValueError(f"无法把紧凑版本号转换为四段格式: {compact_version}")
+        raise ValueError("无法把紧凑版本号转换为四段格式")
 
     build = parts[2]
     if len(build) <= 4:
-        raise ValueError(f"紧凑版本号第三段长度不足，无法拆分为 3/4 结构: {compact_version}")
+        raise ValueError("紧凑版本号第三段长度不足，无法拆分为 3/4 结构")
     return f"{parts[0]}.{parts[1]}.{build[:-4]}.{build[-4:]}"
 
 
@@ -265,11 +192,9 @@ def _normalize_metadata_version(metadata_version: str) -> tuple[str, str]:
     sanitized = metadata_version.split("+", 1)[0]
     parts = sanitized.split(".")
     if len(parts) != 3 or not all(part.isdigit() for part in parts):
-        raise ConsistentGameManifestNotFoundError(f"无法解析 GAME metadata 版本号: {metadata_version}")
+        raise ConsistentGameManifestNotFoundError("无法解析 GAME metadata 版本号")
     if len(parts[2]) <= 4:
-        raise ConsistentGameManifestNotFoundError(
-            f"GAME metadata 版本号不满足 3/4 结构约束: {metadata_version}"
-        )
+        raise ConsistentGameManifestNotFoundError("GAME metadata 版本号不满足 3/4 结构约束")
     return sanitized, f"{parts[0]}.{parts[1]}"
 
 
@@ -277,14 +202,15 @@ def _normalize_exe_version(exe_version: str) -> tuple[str, str]:
     """标准化 exe 版本号并返回紧凑 build 与补丁号."""
     parts = exe_version.split(".")
     if len(parts) != 4 or not all(part.isdigit() for part in parts):
-        raise LcuVersionUnavailableError(f"无法解析 exe 版本号: {exe_version}")
+        raise LcuVersionUnavailableError("无法解析 exe 版本号")
 
     major, minor, build, revision = parts
     if len(revision) > 4:
-        raise LcuVersionUnavailableError(f"exe 版本号第四段超过 4 位: {exe_version}")
+        raise LcuVersionUnavailableError("exe 版本号第四段超过 4 位")
 
     patch_version = f"{major}.{minor}"
     return f"{patch_version}.{build}{revision.zfill(4)}", patch_version
+
 
 def _build_lcu_version_info(exe_version: str) -> VersionInfo:
     """把 LCU exe 版本转换为标准版本模型."""
@@ -342,63 +268,62 @@ class _LcuVersionResolver:
         self._cache: dict[str, VersionInfo] = {}
 
     def resolve(self, manifest_url: str) -> VersionInfo:
-        """解析 manifest 对应的 LCU 精确版本."""
+        """解析 manifest 对应的 LCU 精确版本.
+
+        Args:
+            manifest_url: 固定版本清单的 URL。
+
+        Returns:
+            已验证的 LCU 版本信息。
+
+        Raises:
+            LcuVersionUnavailableError: 无法从清单取得精确版本。
+        """
         cached = self._cache.get(manifest_url)
         if cached is not None:
             return cached
 
-        with TemporaryDirectory(prefix="riotmanifest_lcu_") as temp_dir:
-            manifest = PatcherManifest(file=manifest_url, path=temp_dir)
-            version = self._resolve_from_manifest(manifest=manifest, temp_dir=Path(temp_dir))
+        with Manifest(manifest_url, expected_id=expected_manifest_id(manifest_url)) as manifest:
+            version = self._resolve_from_manifest(manifest)
 
         self._cache[manifest_url] = version
         return version
 
-    def _resolve_from_manifest(self, manifest: PatcherManifest, temp_dir: Path) -> VersionInfo:
-        """从 manifest 内容中选择合适的版本载体进行解析."""
-        if "LeagueClient.exe" in manifest.files:
-            payload = self._download_manifest_file(
-                manifest=manifest,
-                target_file=manifest.files["LeagueClient.exe"],
-                temp_dir=temp_dir,
-            )
-            return _build_lcu_version_info(self._extract_windows_version(payload))
+    def _resolve_from_manifest(self, manifest: Manifest) -> VersionInfo:
+        """优先读 Windows 版本，其次读 macOS 属性表；仅有补丁提示时拒绝推测 build."""
+        if LCU_EXE_PATH in manifest.files:
+            return self._read_windows_version(manifest, LCU_EXE_PATH)
 
-        plist_path = "Contents/LoL/LeagueClient.app/Contents/Info.plist"
-        if plist_path in manifest.files:
-            payload = self._download_manifest_file(
-                manifest=manifest,
-                target_file=manifest.files[plist_path],
-                temp_dir=temp_dir,
-            )
-            return _build_lcu_version_info(self._extract_macos_version(payload))
+        if LCU_MACOS_INFO_PLIST_PATH in manifest.files:
+            with manifest.open(LCU_MACOS_INFO_PLIST_PATH) as source:
+                return _build_lcu_version_info(self._extract_macos_version(source.read()))
 
-        patch_version = self._extract_patch_version_hint(manifest=manifest, temp_dir=temp_dir)
+        patch_version = self._extract_patch_version_hint(manifest)
         if patch_version is not None:
             raise LcuVersionUnavailableError(
-                f"manifest {manifest.file} 只能解析到补丁版本 {patch_version}，无法得到精确 LCU build"
+                f"清单 {manifest.manifest_id:016X} 只能解析到补丁版本 {patch_version}，无法得到精确 LCU build"
             )
+        raise LcuVersionUnavailableError(f"清单 {manifest.manifest_id:016X} 中不存在可用的 LCU 版本载体")
 
-        raise LcuVersionUnavailableError(f"manifest {manifest.file} 中不存在可用的 LCU 版本载体")
-
-    @staticmethod
-    def _download_manifest_file(
-        *,
-        manifest: PatcherManifest,
-        target_file: Any,
-        temp_dir: Path,
-    ) -> bytes:
-        """下载目标文件并返回字节内容."""
-        results = _run_coroutine_sync(
-            manifest.download_files_concurrently(
-                [target_file],
-                concurrency_limit=1,
-                raise_on_error=True,
-            )
+    def _read_windows_version(self, manifest: Manifest, name: str) -> VersionInfo:
+        """从 PE 尾部向前搜索版本，保留相邻窗口间可能被截断的标签和值."""
+        with manifest.open(name) as source:
+            end = source.size
+            overlap = b""
+            # 常见版本资源靠近文件尾；只要找到精确版本就无需再取剩余分片。
+            while end:
+                start = max(0, end - _VERSION_SCAN_WINDOW)
+                window = source.read_at(start, end - start) + overlap
+                try:
+                    version = self._extract_windows_version(window)
+                except LcuVersionUnavailableError:
+                    overlap = window[:_VERSION_LABEL_WINDOW]
+                    end = start
+                else:
+                    return _build_lcu_version_info(version)
+        raise LcuVersionUnavailableError(
+            f"清单 {manifest.manifest_id:016X} 的 {name} 缺少 FileVersion/ProductVersion"
         )
-        if not results or not results[0]:
-            raise LcuVersionUnavailableError(f"下载版本载体失败: {target_file.name}")
-        return (temp_dir / target_file.name).read_bytes()
 
     @staticmethod
     def _extract_windows_version(payload: bytes) -> str:
@@ -406,17 +331,14 @@ class _LcuVersionResolver:
         for label in ("ProductVersion", "FileVersion"):
             marker = label.encode("utf-16le")
             index = payload.find(marker)
-            if index < 0:
-                continue
+            # 代码或资源表也可能包含标签文本，继续查找带版本值的项。
+            while index >= 0:
+                match = WINDOWS_VERSION_PATTERN.search(payload, index, index + _VERSION_LABEL_WINDOW)
+                if match:
+                    return match.group(0).decode("utf-16le")
+                index = payload.find(marker, index + len(marker))
 
-            window = payload[index : index + 512]
-            matches = WINDOWS_VERSION_PATTERN.findall(window)
-            for match in matches:
-                version = match.decode("utf-16le", errors="ignore")
-                if version.count(".") == 3:
-                    return version
-
-        raise LcuVersionUnavailableError("无法从 LeagueClient.exe 中提取 FileVersion/ProductVersion")
+        raise LcuVersionUnavailableError("无法从 PE 中提取 FileVersion/ProductVersion")
 
     @staticmethod
     def _extract_macos_version(payload: bytes) -> str:
@@ -425,33 +347,27 @@ class _LcuVersionResolver:
         Notes:
             这是非主要支持路径，当前主要版本提取目标仍是 Windows 客户端载体。
         """
-        plist_data = plistlib.loads(payload)
+        try:
+            plist_data = plistlib.loads(payload)
+        except (plistlib.InvalidFileException, ValueError, ExpatError):
+            raise LcuVersionUnavailableError("无法解析 Info.plist") from None
+        if not isinstance(plist_data, dict):
+            raise LcuVersionUnavailableError("Info.plist 缺少属性字典")
         for key in ("FileVersion", "CFBundleVersion", "CFBundleShortVersionString"):
             value = plist_data.get(key)
             if isinstance(value, str) and value:
                 return value
         raise LcuVersionUnavailableError("无法从 Info.plist 中提取客户端版本")
 
-    def _extract_patch_version_hint(self, *, manifest: PatcherManifest, temp_dir: Path) -> str | None:
-        """从 `system.yaml` 中提取非严格补丁提示.
-
-        Notes:
-            该路径只提供弱提示，不参与严格版本解析，后续计划删除。
-        """
-        system_file = manifest.files.get("system.yaml")
-        if system_file is None:
+    @staticmethod
+    def _extract_patch_version_hint(manifest: Manifest) -> str | None:
+        """从 system.yaml 读取仅供报错的补丁提示，绝不当作精确 build."""
+        if "system.yaml" not in manifest.files:
             return None
-
-        payload = self._download_manifest_file(
-            manifest=manifest,
-            target_file=system_file,
-            temp_dir=temp_dir,
-        )
-        content = payload.decode("utf-8", errors="ignore")
+        with manifest.open("system.yaml") as source:
+            content = source.read().decode("utf-8", errors="ignore")
         match = SYSTEM_BRANCH_PATTERN.search(content)
-        if match is None:
-            return None
-        return match.group("patch")
+        return match.group("patch") if match else None
 
 
 class LeagueManifestResolver:
@@ -478,7 +394,8 @@ class LeagueManifestResolver:
 
     def load_lcu_data(self) -> None:
         """加载并解析所有 patchline 的 LCU 配置数据."""
-        raw_data = fetch_lcu_data(url=LCU_URL)
+        operation = operation_id()
+        raw_data = fetch_lcu_data(operation=operation)
         records: dict[str, _RegionConfigRecord] = {}
         aliases: dict[str, str] = {}
 
@@ -497,15 +414,11 @@ class LeagueManifestResolver:
                     canonical_region=canonical_region,
                     patchline=str(item.get("patchline") or "").strip().lower(),
                     lcu_config_id=str(item.get("lcu_config_id") or "").strip().upper(),
-                    launcher_region=(
-                        str(item.get("launcher_region") or "").strip().upper() or None
-                    ),
+                    launcher_region=(str(item.get("launcher_region") or "").strip().upper() or None),
                     manifest_url=item["url"],
                     manifest_id=item["manifest_id"],
                     version_hint=item.get("version_hint") or None,
-                    game_version_set=(
-                        str(item.get("game_version_set") or "").strip().upper() or None
-                    ),
+                    game_version_set=(str(item.get("game_version_set") or "").strip().upper() or None),
                     game_artifact_type=item.get("game_artifact_type") or None,
                     game_platform=item.get("game_platform") or None,
                     aliases=alias_values,
@@ -514,23 +427,31 @@ class LeagueManifestResolver:
                 for alias in alias_values:
                     existing_region = aliases.get(alias)
                     if existing_region is not None and existing_region != canonical_region:
-                        logger.warning(
-                            "区域别名 {} 同时命中 {} 与 {}，保留 {}",
-                            alias,
-                            existing_region,
-                            canonical_region,
-                            existing_region,
+                        emit(
+                            "game",
+                            logging.WARNING,
+                            "region_alias_conflict",
+                            operation_id=operation,
+                            stage="discovery",
+                            alias=alias,
+                            retained_region=existing_region,
+                            ignored_region=canonical_region,
                         )
                         continue
                     aliases[alias] = canonical_region
 
         self._lcu_data = records
+        self._game_data.clear()
         self._region_aliases = aliases
 
     def load_game_data(self, regions: list[str] | None = None) -> None:
-        """加载并解析指定大区的 GAME 候选数据."""
+        """加载并解析指定大区的 GAME 候选数据.
+
+        Args:
+            regions: 区域名或 version-set 列表，默认查询 EUW1 和 PBE1。
+        """
         regions = regions or ["EUW1", "PBE1"]
-        logger.debug("正在加载 GAME 数据，大区={}", regions)
+        operation = operation_id()
 
         for region in regions:
             normalized_region = region.strip().upper()
@@ -553,8 +474,8 @@ class LeagueManifestResolver:
                 artifact_platform = record.game_platform or "windows"
 
             releases = fetch_game_data(
+                operation=operation,
                 region=version_set,
-                url_template=GAME_URL_TEMPLATE,
                 artifact_type=artifact_type,
                 platform=artifact_platform,
             )
@@ -569,65 +490,6 @@ class LeagueManifestResolver:
                 )
                 for item in releases
             ]
-
-    def latest_lcu(self, region: str = "EUW") -> dict[str, str] | None:
-        """获取指定大区当前 LCU 配置的兼容视图.
-
-        Deprecated:
-            该兼容接口计划在 `v3.0.0` 删除。请改用
-            `resolve_manifest_pair(region, match_mode=VersionMatchMode.PATCH_LATEST)`
-            或 `get_lcu_manifest(region)`。
-        """
-        _warn_deprecated_latest_api(
-            owner_name=self.__class__.__name__,
-            api_name="latest_lcu",
-            replacement=(
-                "resolve_manifest_pair(region, match_mode=VersionMatchMode.PATCH_LATEST)"
-                " 或 get_lcu_manifest(region)"
-            ),
-        )
-        try:
-            record = self._resolve_region_record(region)
-        except RegionConfigNotFoundError:
-            return None
-        return {
-            "version": record.version_hint or "",
-            "url": record.manifest_url,
-        }
-
-    def latest_game(self, region: str = "EUW") -> dict[str, str] | None:
-        """获取指定大区下版本号最大的 GAME 候选.
-
-        Deprecated:
-            该兼容接口计划在 `v3.0.0` 删除。请改用
-            `resolve_manifest_pair(region, match_mode=VersionMatchMode.PATCH_LATEST)`。
-        """
-        _warn_deprecated_latest_api(
-            owner_name=self.__class__.__name__,
-            api_name="latest_game",
-            replacement="resolve_manifest_pair(region, match_mode=VersionMatchMode.PATCH_LATEST)",
-        )
-        resolved_region = region.strip().upper()
-        releases = self._game_data.get(resolved_region)
-        if releases is None:
-            try:
-                releases = self.list_game_candidates(region)
-            except RegionConfigNotFoundError:
-                if resolved_region not in self._game_data:
-                    self.load_game_data(regions=[resolved_region])
-                releases = self._game_data.get(resolved_region, [])
-            else:
-                resolved_region = self._resolve_region_record(region).canonical_region
-
-        if not releases:
-            return None
-        latest = _select_highest_game_candidate(releases)
-        if latest.version is None:
-            return None
-        return {
-            "version": latest.version.display_version,
-            "url": latest.url,
-        }
 
     def get_lcu_manifest(self, region: str = "EUW") -> ManifestRef:
         """返回指定大区当前 LCU 配置中的 manifest 引用.
@@ -664,29 +526,16 @@ class LeagueManifestResolver:
         Raises:
             RegionConfigNotFoundError: 当目标大区不存在对应配置时抛出。
         """
+        # 单独按 version-set 预加载时未必有 clientconfig，优先复用该次请求的结果。
+        key = region.strip().upper()
+        if not self._lcu_data and key in self._game_data:
+            return list(self._game_data[key])
         record = self._resolve_region_record(region)
         if not record.game_version_set:
             raise RegionConfigNotFoundError(f"区域 {region} 缺少可用的 GAME version-set")
 
         if record.canonical_region not in self._game_data:
-            releases = fetch_game_data(
-                region=record.game_version_set,
-                url_template=GAME_URL_TEMPLATE,
-                artifact_type=record.game_artifact_type or "lol-game-client",
-                platform=record.game_platform or "windows",
-            )
-            self._game_data[record.canonical_region] = [
-                ManifestRef(
-                    artifact_group="game",
-                    region=record.canonical_region,
-                    source="sieve",
-                    url=item["url"],
-                    manifest_id=extract_manifest_id(item["url"]),
-                    version=_build_game_version_info(item["version"]),
-                )
-                for item in releases
-            ]
-
+            self.load_game_data([record.canonical_region])
         return list(self._game_data[record.canonical_region])
 
     def resolve_manifest_pair(
@@ -833,7 +682,19 @@ class LeagueManifestResolver:
         match_mode: VersionMatchMode = VersionMatchMode.IGNORE_REVISION,
         display_mode: VersionDisplayMode = VersionDisplayMode.IGNORE_REVISION,
     ) -> ResolvedVersion:
-        """返回指定大区的统一版本号对象."""
+        """返回指定大区的统一版本号对象.
+
+        Args:
+            region: 区域名或平台别名。
+            match_mode: LCU 和 GAME 版本匹配规则。
+            display_mode: 转成字符串时采用的显示格式。
+
+        Returns:
+            成功匹配的版本对。
+
+        Raises:
+            LeagueManifestError: 区域不可用或未找到匹配版本。
+        """
         pair = self.resolve_manifest_pair(
             region=region,
             match_mode=match_mode,
@@ -844,47 +705,72 @@ class LeagueManifestResolver:
     def build_lcu_extractor(
         self,
         region: str = "EUW",
-        *,
-        manifest_path: StrPath = "",
-        **extractor_kwargs: Any,
+        **manifest_options: Any,
     ) -> WADExtractor:
-        """为指定大区的 LCU 配置构造 WADExtractor."""
-        lcu_manifest = self.get_lcu_manifest(region)
-        manifest = PatcherManifest(file=lcu_manifest.url, path=manifest_path)
-        return WADExtractor(manifest, **extractor_kwargs)
+        """打开指定区域的 LCU 清单供 WAD 读取.
+
+        Args:
+            region: 区域名或平台别名。
+            **manifest_options: 传给 Manifest 的读取选项，例如 cache_bytes。
+
+        Returns:
+            拥有清单的提取器，退出上下文时关闭清单。
+
+        Raises:
+            ModuleNotFoundError: 缺少可选 WAD 依赖。
+            RegionConfigNotFoundError: 未找到区域。
+        """
+        from riotmanifest.extractor import WADExtractor
+        from riotmanifest.extractor.wad_extractor import require_wad
+
+        require_wad()
+        ref = self.get_lcu_manifest(region)
+        manifest_options.setdefault("expected_id", expected_manifest_id(ref.manifest_id))
+        return WADExtractor(ref.url, **manifest_options)
 
     def build_game_extractor(
         self,
         region: str = "EUW",
         *,
-        manifest_path: StrPath = "",
         match_mode: VersionMatchMode = VersionMatchMode.IGNORE_REVISION,
-        **extractor_kwargs: Any,
+        **manifest_options: Any,
     ) -> WADExtractor:
-        """为指定大区的一致 GAME manifest 构造 WADExtractor."""
+        """打开与指定区域 LCU 匹配的 GAME 清单供 WAD 读取.
+
+        Args:
+            region: 区域名或平台别名。
+            match_mode: LCU 和 GAME 版本匹配规则。
+            **manifest_options: 传给 Manifest 的读取选项，例如 bundle_urls。
+
+        Returns:
+            拥有清单的提取器，退出上下文时关闭清单。
+
+        Raises:
+            ModuleNotFoundError: 缺少可选 WAD 依赖。
+            LeagueManifestError: 区域不可用或未找到匹配版本。
+        """
+        from riotmanifest.extractor import WADExtractor
+        from riotmanifest.extractor.wad_extractor import require_wad
+
+        require_wad()
         pair = self.resolve_manifest_pair(region, match_mode=match_mode)
-        manifest = PatcherManifest(file=pair.game.url, path=manifest_path)
-        return WADExtractor(manifest, **extractor_kwargs)
+        manifest_options.setdefault("expected_id", expected_manifest_id(pair.game.manifest_id))
+        return WADExtractor(pair.game.url, **manifest_options)
 
     def available_regions(self) -> list[str]:
-        """返回当前可用的用户可见大区列表."""
+        """首次调用会加载区域配置.
+
+        Returns:
+            已排序的主区域名列表。
+        """
         if not self._lcu_data:
             self.load_lcu_data()
         return sorted(self._lcu_data.keys())
 
-    def available_lcu_regions(self) -> list[str]:
-        """兼容旧方法名，计划在 `v3.0.0` 删除."""
-        return self.available_regions()
-
     def available_game_regions(self) -> list[str]:
-        """返回当前缓存中的 GAME 候选大区列表."""
+        """查看当前缓存中的 GAME 候选大区.
+
+        Returns:
+            已排序的区域名列表。
+        """
         return sorted(self._game_data.keys())
-
-
-class RiotGameData(LeagueManifestResolver):
-    """`LeagueManifestResolver` 的兼容旧名，计划在 `v3.0.0` 删除."""
-
-    def __init__(self) -> None:
-        """初始化兼容旧名实例，并发出弃用提示."""
-        _warn_deprecated_riot_game_data_alias()
-        super().__init__()

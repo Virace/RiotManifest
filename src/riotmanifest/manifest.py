@@ -1,651 +1,595 @@
-"""Riot manifest 解析与并发下载核心实现.
+"""固定 RMAN 清单的只读查询视图与公开入口.
 
-该模块聚焦 manifest 解析与数据模型；
-下载调度由 `riotmanifest.downloader` 子模块负责。
+原生索引持有物理位置和有序引用，Python 仅在访问时构造文件、分片或区间视图。
 """
 
 from __future__ import annotations
 
-import hashlib
-import io
-import os
+import logging
 import re
-from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING, BinaryIO, Union
-from urllib.parse import urljoin, urlparse
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from os import PathLike
+from pathlib import Path
+from time import perf_counter
+from typing import TYPE_CHECKING, NamedTuple, overload
+from urllib.parse import urlsplit
 
-import pyzstd
-
-from riotmanifest.core.binary_parser import BinaryParser
-from riotmanifest.core.chunk_hash import (
-    validate_chunk_hash,
-)
-from riotmanifest.core.errors import (
-    DecompressError,
-    DownloadError,
-)
-from riotmanifest.downloader.scheduler import DownloadScheduler, ProgressCallback
-from riotmanifest.downloader.staging import staging_path
+from riotmanifest import _native
+from riotmanifest.diagnostics import emit, operation_id
+from riotmanifest.errors import ManifestError
+from riotmanifest.reader import FileSource, RangeSource, Reader, ReaderStats
 from riotmanifest.utils.http_client import HttpClientError, http_get_bytes
 
 if TYPE_CHECKING:
-    # 仅类型标注使用，避免运行时对 aiohttp.abc 的硬依赖。
     from aiohttp.abc import AbstractResolver
 
-RETRY_LIMIT = 5
+    from riotmanifest.downloader import ProgressCallback
 
-StrPath = Union[str, "os.PathLike[str]"]
-
-
-class PatcherChunk:
-    """描述 bundle 内单个 chunk 元数据."""
-
-    def __init__(
-        self,
-        chunk_id: int,
-        bundle: PatcherBundle,
-        offset: int,
-        size: int,
-        target_size: int,
-    ):
-        """初始化 chunk 元数据.
-
-        Args:
-            chunk_id: chunk 唯一标识。
-            bundle: 所属 bundle。
-            offset: chunk 在 bundle 内偏移。
-            size: chunk 压缩后大小。
-            target_size: chunk 解压后大小。
-        """
-        self.chunk_id: int = chunk_id
-        self.bundle: PatcherBundle = bundle
-        self.offset: int = offset
-        self.size: int = size
-        self.target_size: int = target_size
-
-    def __hash__(self):
-        """返回基于 chunk_id 的哈希值."""
-        return self.chunk_id
+_DEFAULT_MIRROR = "https://lol.dyn.riotcdn.net/channels/public/bundles/"
+_MAX_U64 = (1 << 64) - 1
 
 
-class PatcherBundle:
-    """描述一个 bundle 与其 chunk 列表."""
+class Chunk(NamedTuple):
+    """分片的物理位置。offset 与 compressed_size 属于 Bundle，size 是展开字节数."""
 
-    def __init__(self, bundle_id: int):
-        """初始化 bundle 对象.
-
-        Args:
-            bundle_id: bundle 唯一标识。
-        """
-        self.bundle_id: int = bundle_id
-        self.chunks: list[PatcherChunk] = []
-
-    def add_chunk(self, chunk_id: int, size: int, target_size: int):
-        """向 bundle 追加一个 chunk 定义."""
-        try:
-            last_chunk = self.chunks[-1]
-            offset = last_chunk.offset + last_chunk.size
-        except IndexError:
-            offset = 0
-        self.chunks.append(PatcherChunk(chunk_id, self, offset, size, target_size))
+    id: int
+    bundle_id: int
+    offset: int
+    compressed_size: int
+    size: int
 
 
-class PatcherFile:
-    """Manifest 中文件元数据及下载接口."""
+class Part(NamedTuple):
+    """单个读取片段。offset 相对已展开分片，output 相对第 request 个请求的结果."""
 
-    def __init__(
-        self,
-        name: str,
-        size: int,
-        link: str,
-        flags: list[str] | None,
-        chunks: list[PatcherChunk],
-        manifest: PatcherManifest,
-        chunk_hash_types: dict[int, int] | None = None,
-    ):
-        """初始化补丁文件对象.
+    request: int
+    offset: int
+    length: int
+    output: int
+    chunk: Chunk
 
-        `hexdigest()` 不是文件字节哈希，而是由 chunk_id 列表计算出的摘要，
-        可用于下载前判断文件内容是否一致。
 
-        Args:
-            name: 文件相对路径。
-            size: 文件字节大小。
-            link: 链接文件目标（为空表示普通文件）。
-            flags: 文件标志列表。
-            chunks: 文件对应的 chunk 列表。
-            manifest: 所属 manifest 对象。
-            chunk_hash_types: chunk_id 到 hash_type 的映射。
-        """
-        self.name: str = name
-        self.size: int = size
-        self.link: str = link
-        self.flags: list[str] | None = flags
+class Plan(NamedTuple):
+    """一组文件区间的只读计划。相同分片可以有多个逻辑写入位置."""
 
-        self.chunks: list[PatcherChunk] = chunks
-        self.manifest: PatcherManifest = manifest
-        self.chunk_hash_types: dict[int, int] = chunk_hash_types or {}
+    hash_type: int
+    parts: tuple[Part, ...]
 
-        self.chunk_cache: dict[int, bytes] = {}
-
-    def hexdigest(self):
-        """Compute a hash unique for this file content."""
-        m = hashlib.sha1()
-        for chunk in self.chunks:
-            m.update(b"%016X" % chunk.chunk_id)
-        return m.hexdigest()
-
-    @staticmethod
-    def langs_predicate(langs):
-        """Return a predicate function for a locale filtering parameter."""
-        if langs is False:
-            # 约定 locale flag 形如 `zh_CN`，仅保留非语言文件。
-            return lambda f: f.flags is None or not any("_" in f and len(f) == 5 for f in f.flags)
-        if langs is True:
-            return lambda f: True
-
-        lang = langs.lower()
-        return lambda f: f.flags is not None and any(f.lower() == lang for f in f.flags)
-
-    async def download_file(
-        self,
-        path: StrPath,
-        concurrency_limit: int | None = None,
-        progress_callback: ProgressCallback | None = None,
-        progress_interval_seconds: float | None = 1.0,
-    ) -> bool:
-        """下载单个文件（委托给 Manifest 全局调度器）.
-
-        Args:
-            path: 文件输出目录。
-            concurrency_limit: 并发 worker 数，不传时使用 manifest 默认值。
-            progress_callback: 可选下载进度回调。
-            progress_interval_seconds: 时间周期上报间隔（秒）。
+    @property
+    def transfer_bytes(self) -> int:
+        """按空缓存估算传输量.
 
         Returns:
-            下载是否成功。
+            去重后的压缩字节数，不含协议开销。
         """
-        self.manifest.path = path
-        results = await self.manifest.download_files_concurrently(
-            [self],
-            concurrency_limit=concurrency_limit,
-            progress_callback=progress_callback,
-            progress_interval_seconds=progress_interval_seconds,
-        )
-        return bool(results and results[0])
-
-    def download_chunk(self, chunk: PatcherChunk) -> bytes:
-        """下载并解压单个 chunk（同步方法）."""
-        if chunk.chunk_id in self.chunk_cache:
-            return self.chunk_cache[chunk.chunk_id]
-
-        url = urljoin(self.manifest.bundle_url, f"{chunk.bundle.bundle_id:016X}.bundle")
-        content = b""
-        for attempt in range(RETRY_LIMIT):
-            try:
-                headers = {"Range": f"bytes={chunk.offset}-{chunk.offset + chunk.size - 1}"}
-                content = http_get_bytes(url, headers=headers)
-                if len(content) != chunk.size:
-                    raise DownloadError(
-                        f"下载的chunk {chunk.chunk_id}失败，获取到 {len(content)} 字节，期望 {chunk.size} 字节，"
-                        f"bundle_id为 {chunk.bundle.bundle_id}"
-                    )
-                break
-            except HttpClientError as exc:
-                if attempt == RETRY_LIMIT - 1:
-                    raise DownloadError(
-                        f"在 {RETRY_LIMIT} 次尝试后，下载chunk {chunk.chunk_id}失败，bundle_id为 {chunk.bundle.bundle_id}"
-                    ) from exc
-
-        try:
-            decompressed_data = pyzstd.decompress(content)
-        except pyzstd.ZstdError as exc:
-            raise DecompressError(f"解压缩chunk {chunk.chunk_id}时出错，bundle_id为 {chunk.bundle.bundle_id}") from exc
-
-        hash_type = self.chunk_hash_types.get(chunk.chunk_id, 0)
-        self.manifest.validate_chunk_hash(
-            chunk_data=decompressed_data,
-            chunk_id=chunk.chunk_id,
-            hash_type=hash_type,
-        )
-
-        self.chunk_cache[chunk.chunk_id] = decompressed_data
-        return decompressed_data
-
-    def download_chunks(self, chunks: list[PatcherChunk]) -> bytes:
-        """下载多个 chunk 并拼接为文件字节串."""
-        combined_data = b""
-        for chunk in chunks:
-            combined_data += self.download_chunk(chunk)
-        return combined_data
+        return sum({part.chunk.id: part.chunk.compressed_size for part in self.parts}.values())
 
 
-class PatcherManifest:
-    """Manifest 解析、索引构建与下载调度入口."""
+def restore(chunk: Chunk, hash_type: int, compressed: bytes) -> bytes:
+    """展开并校验完整的物理分片.
 
-    DEFAULT_GAP_TOLERANCE = 32 * 1024
-    DEFAULT_MAX_RANGES_PER_REQUEST = 30
-    # 整包路径默认关闭；这是显式启用时的建议阈值（2026-07 真实基准：
-    # 批量与稀疏场景请求数均不因整包减少，默认开启只增加浪费流量）。
-    SUGGESTED_FULL_BUNDLE_THRESHOLD = 0.7
-    DEFAULT_MIN_TRANSFER_SPEED_BYTES = 50 * 1024
-    DEFAULT_BASE_TIMEOUT_SECONDS = 30
-    DEFAULT_MAX_TIMEOUT_SECONDS = 3 * 60
-    DEFAULT_SOCK_READ_TIMEOUT_SECONDS = 45
-    def __init__(
-        self,
-        file: StrPath | None,
-        path: StrPath,
-        bundle_url: str = "https://lol.dyn.riotcdn.net/channels/public/bundles/",
-        concurrency_limit: int = 16,
-        max_retries: int = RETRY_LIMIT,
-        *,
-        gap_tolerance: int | None = None,
-        max_ranges_per_request: int | None = None,
-        full_bundle_threshold: float | None = None,
-        bundle_urls: Sequence[str] | None = None,
-        resolver: AbstractResolver | None = None,
-    ):
-        """初始化 manifest 对象并完成解析.
+    Args:
+        chunk: 来自索引的分片位置与预期长度。
+        hash_type: 该文件适用的校验算法。
+        compressed: 整个压缩分片的正文。
 
-        Args:
-            file: 本地 manifest 路径或远程 manifest URL。
-            path: 输出目录。
-            bundle_url: bundle 基础 URL。
-            concurrency_limit: 默认 bundle 并发数。
-            max_retries: 单个 bundle 任务最大重试次数。
-            bundle_urls: 等价镜像 bundle 基础 URL 列表。给定时下载作业按
-                bundle_id 确定性分摊到各 URL，且重试自动切换下一个 URL；
-                首个元素同时作为 `bundle_url`（单 URL 消费方兼容）。LoL 推荐
-                同时传入 `lol.dyn.riotcdn.net` 与 `lol.secure.dyn.riotcdn.net`
-                两个等价域名以获得 CDN 供应商多样性。None 表示仅用 `bundle_url`。
-            resolver: 自定义 aiohttp DNS 解析器（如 `riotmanifest.edge.EdgeSelector`
-                提供的边缘优选 resolver）。注入后下载连接的域名解析交由该对象，
-                并禁用 aiohttp 内建 DNS 缓存以保证解析结果轮转生效。None 走
-                系统 DNS 默认路径。
-            gap_tolerance: Range 合并的 gap 容忍字节数；相邻 chunk 间隔不超过该值
-                时合并为同一请求段（间隔字节会被一并下载但不解压）。None 取
-                `DEFAULT_GAP_TOLERANCE`。
-            max_ranges_per_request: 单次 multipart 请求的最大 Range 段数（Riot CDN
-                对 >30 段返回 400）。None 取 `DEFAULT_MAX_RANGES_PER_REQUEST`。
-            full_bundle_threshold: 整包下载阈值。当某 bundle 需下载字节占其总大小
-                的比例达到该值时，改为不带 Range 头的整包 GET（多余字节只耗网络，
-                不解压不写盘）。默认 None 禁用，始终按 Range 下载；显式启用时
-                建议值见 `SUGGESTED_FULL_BUNDLE_THRESHOLD`。整包不减少请求数，
-                价值在于绕开 CDN multipart 行为差异与提升边缘缓存友好度。
+    Returns:
+        已按长度和内容验证的原始字节。
+
+    Raises:
+        ManifestError: 压缩长度、解压、展开长度或内容校验失败。
+    """
+    return _native.restore(chunk, hash_type, compressed)
+
+
+@dataclass(frozen=True, slots=True)
+class _Chunks(Sequence[Chunk]):
+    """以有序文件引用或物理记录为下标，避免在打开时导出整张表."""
+
+    _index: _native.Index
+    _start: int
+    _count: int
+    _reference: bool
+
+    def __len__(self) -> int:
+        """返回本视图的分片数，保留重复项."""
+        return self._count
+
+    @overload
+    def __getitem__(self, index: int) -> Chunk: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[Chunk, ...]: ...
+
+    def __getitem__(self, index: int | slice) -> Chunk | tuple[Chunk, ...]:
+        """按当前视图的相对下标读取一个位置或显式请求的子序列."""
+        if isinstance(index, slice):
+            return tuple(self[i] for i in range(*index.indices(self._count)))
+        pos = range(self._count)[index]
+        return Chunk(*self._index.chunk(self._start + pos, self._reference))
+
+
+class Bundle(NamedTuple):
+    """物理分片集合。size 为压缩分片区长度，不含可选尾部索引."""
+
+    id: int
+    size: int
+    chunks: Sequence[Chunk]
+
+
+@dataclass(frozen=True, slots=True)
+class File:
+    """固定清单中的一个文件，引用和校验参数始终从所属原生索引取得."""
+
+    manifest: Manifest = field(repr=False)
+    index: int
+    name: str = field(init=False)
+    id: int = field(init=False)
+    size: int = field(init=False)
+    link: str | None = field(init=False)
+    flags: tuple[str, ...] = field(init=False)
+    parameter: int | None = field(init=False)
+    chunks: Sequence[Chunk] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        """用经过边界检查的原生行初始化元数据，不复制分片序列."""
+        native = self.manifest._index
+        name, file_id, size, link, flags, parameter, start, count = native.file(self.index)
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "id", file_id)
+        object.__setattr__(self, "size", size)
+        object.__setattr__(self, "link", link)
+        object.__setattr__(self, "flags", tuple(flags))
+        object.__setattr__(self, "parameter", parameter)
+        object.__setattr__(self, "chunks", _Chunks(native, start, count, True))
+
+    @property
+    def chunk_count(self) -> int:
+        """统计逻辑文件的分片引用.
+
+        Returns:
+            引用数，包含每次重复出现。
+        """
+        return len(self.chunks)
+
+    @property
+    def hash_type(self) -> int:
+        """取得实际使用的分片校验算法.
+
+        Returns:
+            算法编号，缺省参数索引取第 0 项。
 
         Raises:
-            ValueError: file 为空或路径无效时抛出。
+            ManifestError: 缺少参数表、索引越界或算法不受支持。
         """
-        self.file = os.fspath(file) if file else file
-        self.bundles: Iterable[PatcherBundle] = {}
-        self.chunks: dict[int, PatcherChunk] = {}
-        self.flags: dict[int, str] = {}
-        self.files: dict[str, PatcherFile] = {}
-        # 清单原始字节与 ID：供增量更新的存档（ManifestArchive）使用。
-        self.raw_bytes: bytes | None = None
-        self.manifest_id: int = 0
+        return self.manifest._index.hash_type(self.index)
 
-        self.path = path
-        self.bundle_urls = [str(url) for url in bundle_urls] if bundle_urls else [bundle_url]
-        self.bundle_url = self.bundle_urls[0]
-        self.concurrency_limit = concurrency_limit
-        self.gap_tolerance = gap_tolerance if gap_tolerance is not None else self.DEFAULT_GAP_TOLERANCE
-        self.max_ranges_per_request = (
-            max_ranges_per_request if max_ranges_per_request is not None else self.DEFAULT_MAX_RANGES_PER_REQUEST
-        )
-        self.full_bundle_threshold = full_bundle_threshold
-        self.resolver = resolver
-        self.max_retries = max(1, max_retries)
-        self.downloader = DownloadScheduler(self)
-
-        if not file:
-            raise ValueError("file can't be empty")
-
-        file_ref = os.fspath(file)
-        self.file = file_ref
-        parsed_url = urlparse(file_ref)
-
-        if parsed_url.scheme and parsed_url.netloc:
-            raw = http_get_bytes(file_ref)
-        elif os.path.isfile(file_ref):
-            with open(file_ref, "rb") as f:
-                raw = f.read()
-        else:
-            raise ValueError("file error")
-
-        self.raw_bytes = raw
-        self.parse_rman(io.BytesIO(raw))
-
-    def file_output(self, file: PatcherFile) -> str:
-        """返回目标文件的绝对输出路径."""
-        return os.path.join(self.path, file.name)
-
-    @staticmethod
-    def is_complete_file(file: PatcherFile, output: StrPath) -> bool:
-        """判断本地文件是否已完整下载（按大小快速判定）."""
-        return os.path.isfile(output) and os.path.getsize(output) == file.size
-
-    def preallocate_file(self, file: PatcherFile):
-        """在 staging 临时文件上预分配目标大小.
-
-        提交（原子替换）前不触碰目标路径上的已有文件，
-        使其在整个下载过程中保持完整、可作为本地数据复用来源。
-        """
-        output = self.file_output(file)
-        os.makedirs(os.path.dirname(output), exist_ok=True)
-        with open(staging_path(output), "wb") as f:
-            f.truncate(file.size)
-
-    def validate_chunk_hash(self, chunk_data: bytes, chunk_id: int, hash_type: int) -> None:
-        """校验解压后的 chunk 数据哈希是否与 chunk_id 一致."""
-        validate_chunk_hash(chunk_data=chunk_data, chunk_id=chunk_id, hash_type=hash_type)
-
-    def filter_files(self, pattern: str | None = None, flag: str | list[str] | None = None) -> Iterable[PatcherFile]:
-        """按文件名正则与 flag 过滤 manifest 文件项.
-
-        Args:
-            pattern: 文件名匹配正则，不传则不按名称过滤。
-            flag: 目标 flag 字符串或字符串列表，不传则不按 flag 过滤。
+    def hexdigest(self) -> str:
+        """标识同一算法下的有序分片序列.
 
         Returns:
-            满足条件的文件迭代器。
+            算法编号与有序分片 ID 的 BLAKE3 摘要，不能用作文件正文摘要。
+
+        Raises:
+            ManifestError: 无法确定校验参数。
         """
-        if isinstance(flag, str):
-            flag = [flag]
+        return self.manifest._index.digest(self.index)
 
-        if not pattern and not flag:
-            return self.files.values()
+    def plan(self, ranges: Iterable[tuple[int, int]]) -> Plan:
+        """规划多段读取，不查询缓存或发出请求.
 
-        if pattern:
-            name_regex = re.compile(pattern, re.I)
+        Args:
+            ranges: 按交付顺序给出的 (offset, length)，均以文件字节计。
 
-            def name_match(file_item: PatcherFile) -> bool:
-                return bool(name_regex.search(file_item.name))
+        Returns:
+            由原生索引计算的片段与校验算法。
 
-        else:
+        Raises:
+            ManifestError: 范围无效、溢出、越界，或文件无法还原。
+        """
+        try:
+            args = list(ranges)
+            for offset, length in args:
+                if type(offset) is not int or type(length) is not int or min(offset, length) < 0:
+                    raise ValueError
+                if max(offset, length) > _MAX_U64:
+                    raise OverflowError
+            algorithm, parts = self.manifest._index.plan(self.index, args)
+        except (TypeError, ValueError, OverflowError) as exc:
+            code = "overflow" if isinstance(exc, OverflowError) else "invalid_range"
+            raise ManifestError(code, "plan", file_index=self.index, manifest_id=self.manifest.manifest_id) from None
+        return Plan(algorithm, tuple(Part(i, start, size, dest, Chunk(*chunk)) for i, start, size, dest, chunk in parts))
 
-            def name_match(_: PatcherFile) -> bool:
-                return True
+    def open(self) -> FileSource:
+        """打开独立游标，与同清单文件共享验证缓存和在途请求.
 
-        if flag:
+        Returns:
+            可用于 with 的只读区间源。
 
-            def flag_match(file_item: PatcherFile) -> bool:
-                return file_item.flags is not None and any(flag_item in file_item.flags for flag_item in flag)
+        Raises:
+            ManifestError: 清单已关闭或目标为链接。
+        """
+        return self.manifest.open(self)
 
-        else:
 
-            def flag_match(_: PatcherFile) -> bool:
-                return True
+class _Files(Mapping[str, File]):
+    """按原始路径精确查询，迭代时保留清单顺序."""
 
-        return filter(lambda file_item: name_match(file_item) and flag_match(file_item), self.files.values())
+    def __init__(self, manifest: Manifest) -> None:
+        """持有清单，保障借出的视图与其版本一致."""
+        self._manifest = manifest
 
-    async def download_files_concurrently(
+    def __len__(self) -> int:
+        """返回可查询的文件数."""
+        return self._manifest.file_count
+
+    def __iter__(self) -> Iterator[str]:
+        """只为调用者真正遍历到的文件取出名称."""
+        for index in range(len(self)):
+            yield self._manifest._index.file_name(index)
+
+    def __getitem__(self, name: str) -> File:
+        """按路径检索，保留 Mapping 对缺失键的约定."""
+        index = self._manifest._index.file_index(name)
+        if index is None:
+            raise KeyError(name)
+        return self._manifest.file_at(index)
+
+
+def _load(source: str | PathLike[str] | bytes) -> bytes:
+    """打开指定原始清单，失败只带原因类型，避免暴露本地路径和 URL 参数."""
+    if isinstance(source, bytes):
+        return source
+    if isinstance(source, str) and source.lower().startswith(("http://", "https://")):
+        try:
+            return http_get_bytes(source)
+        except HttpClientError as error:
+            raise ManifestError(
+                "source_error",
+                "fetch",
+                retryable=error.retryable,
+                reason=error.reason or type(error).__name__,
+                status=error.status,
+            ) from None
+        except (ValueError, OSError) as error:
+            raise ManifestError(
+                "source_error", "fetch", retryable=isinstance(error, OSError), reason=type(error).__name__
+            ) from None
+    try:
+        return Path(source).read_bytes()
+    except (OSError, ValueError, TypeError) as error:
+        raise ManifestError("io", "read", reason=type(error).__name__, errno=getattr(error, "errno", None)) from None
+
+
+class Manifest:
+    """打开一份固定版本的 RMAN。读取和规划不要求输出目录."""
+
+    def __init__(
         self,
-        files: list[PatcherFile],
-        concurrency_limit: int | None = None,
+        source: str | PathLike[str] | bytes,
+        *,
+        expected_id: int | None = None,
+        bundle_urls: Sequence[str] | None = None,
+        range_source: RangeSource | None = None,
+        cache_bytes: int = 64 << 20,
+        concurrency: int = 16,
+        max_retries: int = 5,
+        timeout: float = 30.0,
+        gap_tolerance: int = 32 << 10,
+        max_ranges_per_request: int = 30,
+        full_bundle_threshold: float | None = None,
+        download_buffer_bytes: int = 128 << 20,
+        resolver: AbstractResolver | None = None,
+    ) -> None:
+        """建立原生索引，不拉取任何 Bundle 正文.
+
+        Args:
+            source: 本地清单路径、HTTP(S) URL 或完整 RMAN 字节。
+            expected_id: 固定的 64 位清单 ID。与头部不符时，在解压前拒绝输入。
+            bundle_urls: 等价的 Bundle 镜像目录，默认使用 Riot 公共镜像。
+            range_source: 本地 Bundle 目录或同步的 (bundle_id, offset, length) 读取函数。
+            cache_bytes: 已验证的按需读取缓存上限，0 禁用。
+            concurrency: 请求并发上限。
+            max_retries: 首次请求后的额外重试次数。
+            timeout: 单次区间连接和读取超时秒数。
+            gap_tolerance: 批量下载合并压缩区间时允许的最大间隙。
+            max_ranges_per_request: 每次批量请求允许的最大段数。
+            full_bundle_threshold: 显式启用整包的覆盖率阈值，默认关闭。
+            download_buffer_bytes: 并发批量作业预计压缩正文预算。
+            resolver: 批量传输的可选 aiohttp DNS 解析器。
+
+        Raises:
+            ManifestError: 清单不可读取、损坏或不受支持。
+            ValueError: 参数超出可用范围。
+        """
+        if expected_id is not None and (type(expected_id) is not int or not 0 <= expected_id <= _MAX_U64):
+            raise ValueError("expected_id 必须是无符号 64 位整数")
+        if isinstance(bundle_urls, str):
+            raise TypeError("bundle_urls 需要 URL 序列")
+        self.bundle_urls = tuple(bundle_urls) if bundle_urls is not None else (_DEFAULT_MIRROR,)
+        if any(urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).netloc for url in self.bundle_urls):
+            raise ValueError("Bundle 镜像必须为 HTTP(S) URL")
+        if (
+            any(type(value) is not int for value in (gap_tolerance, max_ranges_per_request, download_buffer_bytes))
+            or not 0 <= gap_tolerance <= _MAX_U64
+            or not 1 <= max_ranges_per_request <= _MAX_U64
+            or download_buffer_bytes < 1
+        ):
+            raise ValueError("批量传输的间隙、段数或内存预算无效")
+        if full_bundle_threshold is not None and not 0 < full_bundle_threshold <= 1:
+            raise ValueError("整包阈值需要在 (0, 1] 内")
+        self.range_source = range_source
+        self.resolver = resolver
+        self.concurrency = concurrency
+        self.max_retries = max_retries
+        self.timeout = timeout
+        self.gap_tolerance = gap_tolerance
+        self.max_ranges_per_request = max_ranges_per_request
+        self.full_bundle_threshold = full_bundle_threshold
+        self.download_buffer_bytes = download_buffer_bytes
+        op = operation_id()
+        start = perf_counter()
+        diagnostics = logging.getLogger("riotmanifest.index").isEnabledFor(logging.DEBUG)
+        raw = b""
+        try:
+            raw = _load(source)
+            self._index = _native.Index(raw, expected_id=expected_id, diagnostics=diagnostics)
+        except ManifestError as exc:
+            context: dict[str, object] = {"operation_id": op}
+            if len(raw) >= 24 and raw[:4] == b"RMAN":
+                context["manifest_id"] = int.from_bytes(raw[16:24], "little")
+            emit("index", logging.ERROR, "open_failed", stage=exc.stage, code=exc.code, **exc.context, **context)
+            raise exc.with_context(**context) from None
+        (
+            self._manifest_id,
+            self._minor,
+            self.file_count,
+            self.bundle_count,
+            self.chunk_count,
+            self.unique_chunk_count,
+            self.reference_count,
+        ) = self._index.summary()
+        self._reader = Reader(
+            self,
+            bundle_urls=self.bundle_urls,
+            source=range_source,
+            cache_bytes=cache_bytes,
+            concurrency=concurrency,
+            max_retries=max_retries,
+            timeout=timeout,
+        )
+        if diagnostics:
+            for stage, elapsed, length in self._index.diagnostics():
+                emit(
+                    "index",
+                    logging.DEBUG,
+                    "native_stage_completed",
+                    operation_id=op,
+                    stage=stage,
+                    manifest_id=self.manifest_id,
+                    elapsed_seconds=elapsed,
+                    input_bytes=length,
+                    core_version=_native.CORE_VERSION,
+                )
+        emit(
+            "index",
+            logging.DEBUG,
+            "index_ready",
+            operation_id=op,
+            stage="index",
+            manifest_id=self.manifest_id,
+            file_count=self.file_count,
+            chunk_count=self.chunk_count,
+            elapsed_seconds=perf_counter() - start,
+            core_version=_native.CORE_VERSION,
+        )
+
+    @property
+    def manifest_id(self) -> int:
+        """读取固定清单的身份.
+
+        Returns:
+            RMAN 头部声明的无符号 64 位整数。
+        """
+        return self._manifest_id
+
+    @property
+    def version(self) -> tuple[int, int]:
+        """取得 RMAN 格式版本.
+
+        Returns:
+            主、次版本号，与游戏版本无关。
+        """
+        return (2, self._minor)
+
+    @property
+    def files(self) -> Mapping[str, File]:
+        """按路径查询文件.
+
+        Returns:
+            不预先构造所有 Python 文件对象的只读映射。
+        """
+        return _Files(self)
+
+    @property
+    def bundles(self) -> tuple[Bundle, ...]:
+        """按清单顺序查询物理 Bundle.
+
+        Returns:
+            每项只持有该 Bundle 的分片视图。
+        """
+        return tuple(
+            Bundle(bundle_id, size, _Chunks(self._index, start, count, False))
+            for bundle_id, size, start, count in map(self._index.bundle, range(self.bundle_count))
+        )
+
+    def chunk_locations(self, chunk_id: int) -> tuple[Chunk, ...]:
+        """查找同一分片的所有物理副本.
+
+        Args:
+            chunk_id: 无符号 64 位分片标识。
+
+        Returns:
+            所有匹配位置，未命中时为空元组。
+        """
+        return tuple(Chunk(*row) for row in self._index.locations(chunk_id))
+
+    def file_at(self, index: int) -> File:
+        """按清单表顺序取单个文件视图.
+
+        Args:
+            index: 从 0 开始的索引。
+
+        Returns:
+            绑定当前清单的文件。
+
+        Raises:
+            ManifestError: 索引无效。
+        """
+        if not 0 <= index < self.file_count:
+            raise ManifestError("invalid_file", "index", file_index=index, manifest_id=self.manifest_id)
+        return File(self, index)
+
+    def filter_files(
+        self,
+        pattern: str | None = None,
+        flag: str | Iterable[str] | None = None,
+    ) -> Iterator[File]:
+        """按路径正则和语言标记过滤文件.
+
+        Args:
+            pattern: 忽略大小写的正则表达式。
+            flag: 单个或多个精确标记，命中任一即保留。
+
+        Yields:
+            按清单顺序匹配的文件。
+        """
+        regex = re.compile(pattern, re.IGNORECASE) if pattern else None
+        flags = {flag} if isinstance(flag, str) else set(flag or ())
+        for i in range(self.file_count):
+            if regex and not regex.search(self._index.file_name(i)):
+                continue
+            item = self.file_at(i)
+            if not flags or not flags.isdisjoint(item.flags):
+                yield item
+
+    def resolve(self, file: File | str) -> File:
+        """解析路径并拒绝跨清单混用文件视图.
+
+        Args:
+            file: 当前清单内的文件或完整相对路径。
+
+        Returns:
+            已验证归属的文件视图。
+
+        Raises:
+            ManifestError: 路径不存在、版本不符或源已关闭。
+        """
+        self._require_open()
+        if isinstance(file, str):
+            try:
+                return self.files[file]
+            except KeyError:
+                raise ManifestError("invalid_file", "read", manifest_id=self.manifest_id) from None
+        if not isinstance(file, File) or file.manifest is not self:
+            raise ManifestError(
+                "version_mismatch",
+                "read",
+                manifest_id=self.manifest_id,
+                expected=self.manifest_id,
+                actual=file.manifest.manifest_id if isinstance(file, File) else None,
+            )
+        return file
+
+    def open(self, file: File | str) -> FileSource:
+        """按路径或视图打开原始逻辑文件，此时不发出正文请求.
+
+        Args:
+            file: 清单中的普通文件或其路径。
+
+        Returns:
+            支持同步定位、异步区间和子窗口的只读数据源。
+
+        Raises:
+            ManifestError: 文件无效、跨版本、源已关闭或目标是链接。
+        """
+        resolved = self.resolve(file)
+        if resolved.link:
+            raise ManifestError("invalid_file", "read", manifest_id=self.manifest_id, file_index=resolved.index)
+        return self._reader.open(resolved)
+
+    @property
+    def stats(self) -> ReaderStats:
+        """查看区间读取的累计统计.
+
+        Returns:
+            本清单的读量和缓存快照，批量下载另计。
+        """
+        return self._reader.stats
+
+    @property
+    def closed(self) -> bool:
+        """检查清单是否已关闭.
+
+        Returns:
+            所有借用源均已失效时为真。
+        """
+        return self._reader.closed
+
+    def _require_open(self) -> None:
+        """在新操作开始前检查清单生命周期，避免关闭后继续访问网络."""
+        if self.closed:
+            raise ManifestError("closed", "read", manifest_id=self.manifest_id)
+
+    def close(self) -> None:
+        """关闭读取器，释放缓存并使借出的文件源和窗口全部失效."""
+        self._reader.close()
+
+    def __enter__(self) -> Manifest:
+        """进入当前清单，禁止重新打开已失效的数据源."""
+        self._require_open()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        """退出时关闭文件读取器."""
+        self.close()
+
+    async def download(
+        self,
+        files: Iterable[File | str],
+        output_dir: str | PathLike[str],
+        *,
+        concurrency: int | None = None,
         raise_on_error: bool = True,
         progress_callback: ProgressCallback | None = None,
         progress_interval_seconds: float | None = 1.0,
     ) -> tuple[bool, ...]:
-        """并发下载多个文件（下载调度入口）.
+        """一次提交批量下载，按目标文件原子替换，不管理安装状态.
 
         Args:
-            files: 需要下载的文件列表。
-            concurrency_limit: 并发 worker 数，不传时使用 manifest 默认值。
-            raise_on_error: 是否在任意 bundle 失败时抛出批量异常。
-            progress_callback: 可选下载进度回调。
-            progress_interval_seconds: 时间周期上报间隔（秒）；<=0 或 None 表示禁用。
+            files: 本清单文件或路径。
+            output_dir: 本次下载目录。
+            concurrency: 可选并发上限。
+            raise_on_error: 部分失败时是否抛出包含明细的异常。
+            progress_callback: 批量进度回调。
+            progress_interval_seconds: 周期上报间隔，None 或非正数禁用。
 
         Returns:
-            与输入文件顺序一致的下载结果元组。
+            按输入顺序排列的结果，链接只跳过不落盘。
+
+        Raises:
+            ManifestError: 文件来自其他版本、源已关闭或批量下载失败。
         """
-        return await self.downloader.download_files_concurrently(
+        from riotmanifest.downloader import download
+
+        self._require_open()
+        return await download(
+            self,
             files,
-            concurrency_limit,
-            raise_on_error,
-            progress_callback,
-            progress_interval_seconds,
+            output_dir,
+            concurrency=concurrency,
+            raise_on_error=raise_on_error,
+            progress_callback=progress_callback,
+            progress_interval_seconds=progress_interval_seconds,
         )
-
-    def parse_rman(self, f: BinaryIO):
-        """解析 RMAN 头部并进入主体解析流程."""
-        parser = BinaryParser(f)
-
-        magic, version_major, version_minor = parser.unpack("<4sBB")
-        if magic != b"RMAN":
-            raise ValueError("invalid magic code")
-        if (version_major, version_minor) not in ((2, 0), (2, 1)):
-            raise ValueError(f"unsupported RMAN version: {version_major}.{version_minor}")
-
-        flags, offset, length, manifest_id, _body_length = parser.unpack("<HLLQL")
-        self.manifest_id = manifest_id
-        if not flags & (1 << 9):
-            raise ValueError(f"unsupported RMAN flags: {flags:#06x}")
-        if offset != parser.tell():
-            raise ValueError(f"invalid RMAN body offset: expected={parser.tell()}, got={offset}")
-
-        body_stream = io.BytesIO(pyzstd.decompress(parser.raw(length)))
-        return self.parse_body(body_stream)
-
-    def parse_body(self, f: BinaryIO):
-        """解析 manifest 主体并构建 bundle/chunk/file 索引."""
-        parser = BinaryParser(f)
-
-        # header 为未知扩展段，按长度直接跳过。
-        (header_len,) = parser.unpack("<l")
-        parser.skip(header_len)
-
-        # 六张核心表的 offset 为“相对当前位置”的偏移，先统一转换为绝对偏移。
-        offsets_base = parser.tell()
-        offsets = [offsets_base + 4 * index + value for index, value in enumerate(parser.unpack("<6l"))]
-
-        parser.seek(offsets[0])
-        self.bundles = list(self._parse_table(parser, self._parse_bundle))
-
-        parser.seek(offsets[1])
-        self.flags = dict(self._parse_table(parser, self._parse_flag))
-
-        # 先构建 chunk 索引，后续文件表会按 chunk_id 直接引用。
-        self.chunks = {chunk.chunk_id: chunk for bundle in self.bundles for chunk in bundle.chunks}
-
-        parser.seek(offsets[2])
-        file_entries = list(self._parse_table(parser, self._parse_file_entry))
-
-        parser.seek(offsets[3])
-        directories = {
-            directory_id: (name, parent)
-            for name, directory_id, parent in self._parse_table(parser, self._parse_directory)
-        }
-
-        parameter_hash_types: list[int] = []
-        if len(offsets) > 5 and offsets[5] > 0:
-            parser.seek(offsets[5])
-            parameter_hash_types = list(self._parse_table(parser, self._parse_parameter))
-
-        self.files = {}
-        for name, link, flag_ids, dir_id, file_size, chunk_ids, param_index in file_entries:
-            # 目录链采用 parent 指针，逆向回溯拼接完整路径。
-            while dir_id is not None:
-                dir_name, dir_id = directories[dir_id]
-                name = f"{dir_name}/{name}"
-
-            flags = [self.flags[index] for index in flag_ids] if flag_ids is not None else None
-            file_chunks = [self.chunks[chunk_id] for chunk_id in chunk_ids]
-
-            hash_type = 0
-            if param_index is not None and 0 <= param_index < len(parameter_hash_types):
-                hash_type = parameter_hash_types[param_index]
-            chunk_hash_types = {chunk_id: hash_type for chunk_id in chunk_ids}
-
-            self.files[name] = PatcherFile(
-                name=name,
-                size=file_size,
-                link=link,
-                flags=flags,
-                chunks=file_chunks,
-                manifest=self,
-                chunk_hash_types=chunk_hash_types,
-            )
-
-    @staticmethod
-    def _parse_table(parser: BinaryParser, entry_parser):
-        """按 offset-table 结构迭代解析表项."""
-        (count,) = parser.unpack("<l")
-
-        for _ in range(count):
-            pos = parser.tell()
-            (offset,) = parser.unpack("<l")
-            parser.seek(pos + offset)
-            yield entry_parser(parser)
-            parser.seek(pos + 4)
-
-    @classmethod
-    def _parse_bundle(cls, parser: BinaryParser):
-        """解析 bundle 条目并构建其 chunk 列表."""
-
-        def parse_chunk_entry(_: BinaryParser):
-            fields = cls._parse_field_table(
-                parser,
-                (
-                    ("chunk_id", "<Q"),
-                    ("compressed_size", "<L"),
-                    ("uncompressed_size", "<L"),
-                ),
-            )
-            return fields["chunk_id"], fields["compressed_size"], fields["uncompressed_size"]
-
-        fields = cls._parse_field_table(
-            parser,
-            (
-                ("bundle_id", "<Q"),
-                ("chunks_offset", "offset"),
-            ),
-        )
-
-        bundle = PatcherBundle(fields["bundle_id"])
-        parser.seek(fields["chunks_offset"])
-        for chunk_id, compressed_size, uncompressed_size in cls._parse_table(parser, parse_chunk_entry):
-            bundle.add_chunk(chunk_id, compressed_size, uncompressed_size)
-        return bundle
-
-    @staticmethod
-    def _parse_flag(parser: BinaryParser):
-        """解析 flag 表项（flag_id -> flag_name）."""
-        parser.skip(4)
-        flag_id, offset = parser.unpack("<xxxBl")
-        parser.skip(offset - 4)
-        return flag_id, parser.unpack_string()
-
-    @classmethod
-    def _parse_file_entry(cls, parser: BinaryParser):
-        """解析文件表项并返回标准化元组."""
-        fields = cls._parse_field_table(
-            parser,
-            (
-                ("file_id", "<Q"),
-                ("directory_id", "<Q"),
-                ("file_size", "<L"),
-                ("name", "str"),
-                ("flags", "<Q"),
-                None,
-                None,
-                ("chunks", "offset"),
-                None,
-                ("link", "str"),
-                None,
-                ("param_index", "<B"),
-                None,
-            ),
-        )
-
-        flag_mask = fields["flags"]
-        flag_ids = [i + 1 for i in range(64) if flag_mask & 1 << i] if flag_mask else None
-
-        parser.seek(fields["chunks"])
-        (chunk_count,) = parser.unpack("<L")
-        chunk_ids = list(parser.unpack(f"<{chunk_count}Q"))
-
-        return (
-            fields["name"],
-            fields["link"],
-            flag_ids,
-            fields["directory_id"],
-            fields["file_size"],
-            chunk_ids,
-            fields["param_index"],
-        )
-
-    @classmethod
-    def _parse_parameter(cls, parser: BinaryParser):
-        """解析 parameter 表，返回 hash_type（缺省为 0）."""
-        fields = cls._parse_field_table(
-            parser,
-            (
-                None,
-                ("hash_type", "<B"),
-                ("min_chunk_size", "<L"),
-                ("max_chunk_size", "<L"),
-                ("max_uncompressed_size", "<L"),
-            ),
-        )
-        return fields["hash_type"] or 0
-
-    @classmethod
-    def _parse_directory(cls, parser: BinaryParser):
-        """解析目录表项并返回 (name, directory_id, parent_id)."""
-        fields = cls._parse_field_table(
-            parser,
-            (
-                ("directory_id", "<Q"),
-                ("parent_id", "<Q"),
-                ("name", "str"),
-            ),
-        )
-        return fields["name"], fields["directory_id"], fields["parent_id"]
-
-    @staticmethod
-    def _parse_field_table(parser: BinaryParser, fields):
-        """按 FlatBuffer vtable 语义解析字段集合.
-
-        Args:
-            parser: 二进制解析器。
-            fields: 字段定义列表，元素为 `(name, fmt)` 或 `None`。
-
-        Returns:
-            字段名到值的映射，缺省字段返回 `None`。
-        """
-        entry_pos = parser.tell()
-        fields_pos = entry_pos - parser.unpack("<l")[0]
-        output: dict[str, object | None] = {}
-
-        parser.seek(fields_pos)
-        vtable_size = parser.unpack("<H")[0]
-        parser.skip(2)
-        noffsets = (vtable_size - 4) // 2
-        offsets = parser.unpack(f"<{noffsets}H")
-
-        for index, field_def in enumerate(fields):
-            if field_def is None:
-                continue
-
-            name, fmt = field_def
-            if index >= noffsets or (offset := offsets[index]) == 0 or fmt is None:
-                output[name] = None
-                continue
-
-            pos = entry_pos + offset
-            parser.seek(pos)
-
-            if fmt == "offset":
-                value = pos + parser.unpack("<l")[0]
-            elif fmt == "str":
-                rel_offset = parser.unpack("<l")[0]
-                parser.seek(pos + rel_offset)
-                value = parser.unpack_string()
-            else:
-                value = parser.unpack(fmt)[0]
-
-            output[name] = value
-
-        return output

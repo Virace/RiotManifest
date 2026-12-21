@@ -1,424 +1,287 @@
-"""下载传输层对比测试：aiohttp vs urllib3（真实网络集成）."""
+"""可选传输基准，固定清单与目标并对照实际提交的每个文件.
+
+默认比较 aiohttp 和 urllib3。额外 Rust 原型由环境指定的实验模块提供，
+不打进 wheel。原型的 open_manifest(raw) 在计时前解析同一清单，返回
+download(names, directory, bundle_urls, concurrency) 接口，结果为
+(按 plan.job(i) 形状排列的作业列表, 请求数, 响应字节, 重试数)。
+"""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import importlib
 import os
-import re
-import tempfile
 import time
-import types
+from collections import deque
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
+from typing import cast
 
+import aiohttp
 import pytest
-from urllib3 import PoolManager
-from urllib3.util import Timeout
+import urllib3
 
-from riotmanifest.core.errors import DownloadError
-from riotmanifest.downloader import ChunkRange, DownloadScheduler
-from riotmanifest.manifest import PatcherFile, PatcherManifest
+from riotmanifest import Manifest, ManifestError
+from riotmanifest.downloader import DownloadProgress, plan_download, transport
+from riotmanifest.downloader.staging import run_blocking
+from riotmanifest.downloader.transport import BundleJob, Transfer
+from riotmanifest.utils.http_client import http_get_bytes
 
-
-@dataclass(frozen=True)
-class TransportBenchResult:
-    """单次传输层基准结果."""
-
-    transport: str
-    elapsed_seconds: float
-    downloaded_bytes: int
-    throughput_mb_per_sec: float
-    file_count: int
-    job_count: int
-    bundle_count: int
-    range_count: int
-    unique_chunk_count: int
+_DEFAULT_MANIFEST = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/BA80B75282F55531.manifest"
+_MODES = {
+    "both": ("aiohttp", "urllib3"),
+    "all": ("aiohttp", "urllib3", "rust"),
+    "aiohttp": ("aiohttp",),
+    "urllib3": ("urllib3",),
+    "rust": ("rust",),
+}
 
 
-def _env_int(name: str, default: int) -> int:
-    value = os.getenv(name)
-    if not value:
-        return default
-    return int(value)
+@dataclass(slots=True)
+class _PoolResponse:
+    """仅转换流式读取接口，复用正式入口对状态码、范围及 multipart 的校验."""
+
+    response: urllib3.HTTPResponse
+
+    @property
+    def status(self) -> int:
+        """返回远端 HTTP 状态."""
+        return self.response.status
+
+    @property
+    def headers(self) -> urllib3.HTTPHeaderDict:
+        """返回未经改写的响应头."""
+        return self.response.headers
+
+    @property
+    def content_length(self) -> int | None:
+        """返回剩余可读字节，分块编码时未知."""
+        return self.response.length_remaining
+
+    @property
+    def content(self) -> _PoolResponse:
+        """供无 Content-Length 时执行有限长度读取."""
+        return self
+
+    async def read(self) -> bytes:
+        """读取已核对声明长度的响应正文.
+
+        Returns:
+            未经 HTTP 自动解码的字节。
+
+        Raises:
+            urllib3.exceptions.HTTPError: 连接提前中断或读取超时。
+        """
+        return await run_blocking(self.response.read)
+
+    async def readexactly(self, count: int) -> bytes:
+        """最多取指定字节数，提前到达 EOF 时保留已读正文.
+
+        Args:
+            count: 响应预算加一字节。
+
+        Returns:
+            指定长度的字节。
+
+        Raises:
+            asyncio.IncompleteReadError: 响应不足指定字节。
+        """
+        payload = await run_blocking(self.response.read, count)
+        if len(payload) < count:
+            raise asyncio.IncompleteReadError(payload, count)
+        return payload
 
 
-def _parse_urllib3_multipart_response(
-    payload: bytes,
-    content_type: str,
-    ranges: list[ChunkRange],
-    bundle_id: int,
-    scheduler: DownloadScheduler,
-) -> list[bytes]:
-    """解析 urllib3 原始响应中的 multipart/byteranges 数据."""
-    boundary_match = re.search(r'boundary=(?:"([^"]+)"|([^;]+))', content_type, re.I)
-    if boundary_match is None:
-        raise DownloadError(f"multipart 缺少 boundary: bundle_id={bundle_id}, content_type={content_type}")
+@dataclass(slots=True)
+class _PoolSession:
+    """用线程池执行阻塞 I/O，其余工作交给相同的下载调度."""
 
-    boundary = (boundary_match.group(1) or boundary_match.group(2) or "").strip()
-    if not boundary:
-        raise DownloadError(f"multipart boundary 为空: bundle_id={bundle_id}, content_type={content_type}")
+    pool: urllib3.PoolManager
 
-    delimiter = b"--" + boundary.encode()
-    raw_parts = payload.split(delimiter)
-    if len(raw_parts) < 3:
-        raise DownloadError(f"multipart 结构异常: bundle_id={bundle_id}, content_type={content_type}")
+    @asynccontextmanager
+    async def get(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        timeout: aiohttp.ClientTimeout,
+        allow_redirects: bool,
+    ) -> AsyncIterator[_PoolResponse]:
+        """仅取响应头，未消费完的连接关闭后再交回连接池.
 
-    index_by_range = {(chunk_range.start, chunk_range.end): idx for idx, chunk_range in enumerate(ranges)}
-    mapped_parts: list[bytes | None] = [None] * len(ranges)
-    fallback_parts: list[bytes] = []
+        Args:
+            url: 调度器为本次尝试选中的镜像地址。
+            headers: Range 和编码限制。
+            timeout: 与正式传输相同的超时配置。
+            allow_redirects: 是否允许重定向。
 
-    for raw_part in raw_parts[1:]:
-        if raw_part.startswith(b"--"):
-            break
+        Yields:
+            可在作用域内消费的响应。
 
-        normalized = raw_part[2:] if raw_part.startswith(b"\r\n") else raw_part
-        header_bytes, separator, body_with_tail = normalized.partition(b"\r\n\r\n")
-        if not separator:
-            continue
-
-        body = body_with_tail[:-2] if body_with_tail.endswith(b"\r\n") else body_with_tail
-        headers: dict[str, str] = {}
-        for line in header_bytes.split(b"\r\n"):
-            key_bytes, sep, value_bytes = line.partition(b":")
-            if not sep:
-                continue
-            key = key_bytes.decode("ascii", errors="ignore").strip().lower()
-            value = value_bytes.decode("iso-8859-1", errors="ignore").strip()
-            headers[key] = value
-
-        content_range = headers.get("content-range", "")
-
-        mapped = False
-        if content_range:
-            match = scheduler.CONTENT_RANGE_REGEX.match(content_range)
-            if match:
-                start = int(match.group(1))
-                end = int(match.group(2))
-                idx = index_by_range.get((start, end))
-                if idx is not None and mapped_parts[idx] is None:
-                    mapped_parts[idx] = body
-                    mapped = True
-
-        if not mapped:
-            fallback_parts.append(body)
-
-    for idx, value in enumerate(mapped_parts):
-        if value is None:
-            if not fallback_parts:
-                raise DownloadError(f"multipart段数不足: bundle_id={bundle_id}, expected={len(ranges)}")
-            mapped_parts[idx] = fallback_parts.pop(0)
-
-    if fallback_parts:
-        raise DownloadError(f"multipart段数过多: bundle_id={bundle_id}, expected={len(ranges)}, actual>{len(ranges)}")
-
-    return [part for part in mapped_parts if part is not None]
-
-
-def _fetch_ranges_data_urllib3_sync(
-    scheduler: DownloadScheduler,
-    pool: PoolManager,
-    bundle_id: int,
-    ranges: list[ChunkRange],
-) -> list[bytes]:
-    """使用 urllib3 发起 multi-range 请求并返回分段数据."""
-    if not ranges:
-        return []
-
-    total_bytes = sum(chunk_range.end - chunk_range.start + 1 for chunk_range in ranges)
-    timeout_seconds = scheduler.manifest.DEFAULT_BASE_TIMEOUT_SECONDS + int(
-        total_bytes / float(scheduler.manifest.DEFAULT_MIN_TRANSFER_SPEED_BYTES)
-    )
-    timeout_seconds = min(timeout_seconds, scheduler.manifest.DEFAULT_MAX_TIMEOUT_SECONDS)
-    timeout_seconds = max(timeout_seconds, scheduler.manifest.DEFAULT_BASE_TIMEOUT_SECONDS)
-
-    bundle_url = scheduler.manifest.bundle_url.rstrip("/") + f"/{bundle_id:016X}.bundle"
-    headers = {
-        "Range": scheduler.build_range_header(ranges),
-        "Accept-Encoding": "identity",
-    }
-    timeout = Timeout(connect=30.0, read=float(timeout_seconds))
-
-    try:
-        response = pool.request(
-            "GET",
-            bundle_url,
-            headers=headers,
-            timeout=timeout,
-            retries=False,
-            preload_content=True,
-        )
-    except Exception as exc:  # noqa: BLE001
-        raise DownloadError(f"urllib3 请求失败: bundle_id={bundle_id}, error={exc}") from exc
-
-    if response.status not in (200, 206):
-        raise DownloadError(f"HTTP状态异常: {response.status}, bundle_id={bundle_id}")
-
-    payload = bytes(response.data or b"")
-    content_type = str(response.headers.get("Content-Type", ""))
-    content_type_lower = content_type.lower()
-
-    if response.status == 200:
-        range_payloads = scheduler.extract_ranges_from_full_body(payload, ranges, bundle_id)
-    else:
-        if content_type_lower.startswith("multipart/"):
-            range_payloads = _parse_urllib3_multipart_response(
-                payload=payload,
-                content_type=content_type,
-                ranges=ranges,
-                bundle_id=bundle_id,
-                scheduler=scheduler,
-            )
-        else:
-            if len(ranges) != 1:
-                raise DownloadError(f"多段range未返回multipart: bundle_id={bundle_id}, ranges={len(ranges)}")
-            range_payloads = [payload]
-
-    if len(range_payloads) != len(ranges):
-        raise DownloadError(
-            f"range响应数量不匹配: bundle_id={bundle_id}, expected={len(ranges)}, actual={len(range_payloads)}"
-        )
-
-    for chunk_range, range_payload in zip(ranges, range_payloads, strict=False):
-        expected_size = chunk_range.end - chunk_range.start + 1
-        if len(range_payload) != expected_size:
-            raise DownloadError(
-                f"下载range失败: bundle_id={bundle_id}, range={chunk_range.start}-{chunk_range.end}, "
-                f"actual={len(range_payload)}, expected={expected_size}"
-            )
-
-    return range_payloads
-
-
-def _resolve_target_files(manifest: PatcherManifest, target_names: list[str]) -> list[PatcherFile]:
-    """把文件名列表映射回当前 manifest 的文件对象."""
-    files = [manifest.files[name] for name in target_names if name in manifest.files]
-    if not files:
-        raise RuntimeError("未找到任何可下载目标文件")
-    return files
-
-
-def _collect_metrics(
-    *,
-    transport: str,
-    manifest: PatcherManifest,
-    target_files: list[PatcherFile],
-    out_dir: str,
-    elapsed_seconds: float,
-) -> TransportBenchResult:
-    """汇总下载结果指标并返回基准结果."""
-    downloaded_bytes = 0
-    for file in target_files:
-        output = os.path.join(out_dir, file.name)
-        if not os.path.isfile(output):
-            raise RuntimeError(f"{transport} 缺失输出文件: {file.name}")
-        size = os.path.getsize(output)
-        if size != file.size:
-            raise RuntimeError(f"{transport} 文件大小不匹配: {file.name}, actual={size}, expected={file.size}")
-        downloaded_bytes += size
-
-    jobs = manifest.downloader.build_bundle_jobs(target_files)
-    bundle_count = len({job.bundle_id for job in jobs})
-    range_count = sum(len(job.ranges) for job in jobs)
-    unique_chunk_count = sum(len(tasks) for tasks in manifest.downloader.build_global_task_map(target_files).values())
-    throughput = (downloaded_bytes / (1024 * 1024)) / max(elapsed_seconds, 1e-9)
-    return TransportBenchResult(
-        transport=transport,
-        elapsed_seconds=elapsed_seconds,
-        downloaded_bytes=downloaded_bytes,
-        throughput_mb_per_sec=throughput,
-        file_count=len(target_files),
-        job_count=len(jobs),
-        bundle_count=bundle_count,
-        range_count=range_count,
-        unique_chunk_count=unique_chunk_count,
-    )
-
-
-def _run_aiohttp_bench(
-    *,
-    manifest_url: str,
-    target_names: list[str],
-    concurrency: int,
-) -> TransportBenchResult:
-    """运行 aiohttp 传输层基准."""
-    with tempfile.TemporaryDirectory(prefix="riot_transport_aiohttp_") as out_dir:
-        manifest = PatcherManifest(file=manifest_url, path=out_dir, concurrency_limit=concurrency)
-        target_files = _resolve_target_files(manifest, target_names)
-
-        start = time.perf_counter()
-        results = asyncio.run(
-            manifest.download_files_concurrently(
-                target_files,
-                concurrency_limit=concurrency,
-                raise_on_error=True,
-                progress_callback=None,
-                progress_interval_seconds=None,
-            )
-        )
-        elapsed_seconds = time.perf_counter() - start
-        if not all(results):
-            raise RuntimeError("aiohttp 下载存在失败项")
-
-        return _collect_metrics(
-            transport="aiohttp",
-            manifest=manifest,
-            target_files=target_files,
-            out_dir=out_dir,
-            elapsed_seconds=elapsed_seconds,
-        )
-
-
-def _run_urllib3_bench(
-    *,
-    manifest_url: str,
-    target_names: list[str],
-    concurrency: int,
-) -> TransportBenchResult:
-    """运行 urllib3 传输层基准（保留 multi-range 策略）."""
-    with tempfile.TemporaryDirectory(prefix="riot_transport_urllib3_") as out_dir:
-        manifest = PatcherManifest(file=manifest_url, path=out_dir, concurrency_limit=concurrency)
-        target_files = _resolve_target_files(manifest, target_names)
-        scheduler = manifest.downloader
-        pool = PoolManager(
-            num_pools=max(16, concurrency * 2),
-            maxsize=max(32, concurrency * 4),
-            retries=False,
-        )
-
-        async def _fetch_via_urllib3(self, session, bundle_id, ranges):  # pylint: disable=unused-argument
-            return await asyncio.to_thread(
-                _fetch_ranges_data_urllib3_sync,
-                self,
-                pool,
-                bundle_id,
-                ranges,
-            )
-
-        original_fetch = scheduler.fetch_ranges_data
-        scheduler.fetch_ranges_data = types.MethodType(_fetch_via_urllib3, scheduler)
+        Raises:
+            ManifestError: 网络错误或超时。
+        """
         try:
-            start = time.perf_counter()
-            results = asyncio.run(
-                manifest.download_files_concurrently(
-                    target_files,
-                    concurrency_limit=concurrency,
-                    raise_on_error=True,
-                    progress_callback=None,
-                    progress_interval_seconds=None,
-                )
+            response = await run_blocking(
+                self.pool.request,
+                "GET",
+                url,
+                headers=headers,
+                timeout=urllib3.Timeout(
+                    total=timeout.total, connect=timeout.sock_connect, read=timeout.sock_read
+                ),
+                redirect=allow_redirects,
+                retries=False,
+                preload_content=False,
+                decode_content=False,
             )
-            elapsed_seconds = time.perf_counter() - start
-        finally:
-            scheduler.fetch_ranges_data = original_fetch
-            pool.clear()
+            try:
+                yield _PoolResponse(response)
+            finally:
+                if not response.isclosed():
+                    response.close()
+                response.release_conn()
+        except urllib3.exceptions.HTTPError as exc:
+            code = "timeout" if isinstance(exc, urllib3.exceptions.TimeoutError) else "transport_error"
+            raise ManifestError(code, "fetch", retryable=True, reason=type(exc).__name__) from None
 
-        if not all(results):
-            raise RuntimeError("urllib3 下载存在失败项")
 
-        return _collect_metrics(
-            transport="urllib3",
-            manifest=manifest,
-            target_files=target_files,
-            out_dir=out_dir,
-            elapsed_seconds=elapsed_seconds,
+def _use_urllib3(patch: pytest.MonkeyPatch, pool: urllib3.PoolManager) -> None:
+    """只替换会话，避免让两个基准各自维护 Range 和重试语义."""
+    original = transport.fetch_job
+    replacement = cast(aiohttp.ClientSession, _PoolSession(pool))
+
+    async def fetch(
+        session: aiohttp.ClientSession,
+        urls: Sequence[str],
+        job: BundleJob,
+        attempt: int,
+        transfer: Transfer,
+    ) -> list[bytes]:
+        """用同一会话执行当前作业，响应由正式传输函数校验."""
+        return await original(replacement, urls, job, attempt, transfer)
+
+    patch.setattr(transport, "fetch_job", fetch)
+
+
+def _check_output(directory: Path, targets: dict[str, int]) -> dict[str, bytes]:
+    """在计时区间外检查提交结果，避免总字节数相同却把分片写错位置."""
+    digests = {}
+    for name, expected in targets.items():
+        path = directory / name
+        assert path.is_file() and path.stat().st_size == expected, name
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            while block := stream.read(1 << 20):
+                digest.update(block)
+        digests[name] = digest.digest()
+    return digests
+
+
+def _python_download(
+    manifest: Manifest,
+    names: list[str],
+    directory: Path,
+    concurrency: int,
+    mode: str,
+) -> tuple[float, int, int, int]:
+    """仅对完整下载计时，返回秒数、实际请求、传输及重试计数."""
+    events: deque[DownloadProgress] = deque(maxlen=1)
+    with pytest.MonkeyPatch.context() as patch, urllib3.PoolManager(maxsize=concurrency) as pool:
+        if mode == "urllib3":
+            _use_urllib3(patch, pool)
+        started = time.perf_counter()
+        results = asyncio.run(
+            manifest.download(
+                names,
+                directory,
+                concurrency=concurrency,
+                progress_callback=events.append,
+                progress_interval_seconds=None,
+            ),
         )
+        elapsed = time.perf_counter() - started
+    assert len(results) == len(names) and all(results)
+    last = events[-1]
+    return elapsed, last.requests, last.transferred_bytes, last.retries
 
 
 @pytest.mark.integration
-def test_downloader_transport_compare_on_full_zh_cn_wad():
-    """真实网络对比测试：全量下载 zh_CN wad.client，比较传输层表现。."""
+def test_downloader_transport_compare_on_full_zh_cn_wad(tmp_path: Path) -> None:
+    """在同一清单、镜像、作业划分和并发下轮换传输实现，按文件核对输出."""
     if os.getenv("RIOT_TRANSPORT_BENCH_RUN", "0") != "1":
-        pytest.skip("未启用传输层对比基准（设置 RIOT_TRANSPORT_BENCH_RUN=1 可执行）")
+        pytest.skip("设置 RIOT_TRANSPORT_BENCH_RUN=1 运行真实传输对照")
 
-    manifest_url = os.getenv(
-        "RIOT_TRANSPORT_MANIFEST_URL",
-        "https://lol.secure.dyn.riotcdn.net/channels/public/releases/BA80B75282F55531.manifest",
-    )
-    concurrency = _env_int("RIOT_TRANSPORT_CONCURRENCY", 16)
     mode = os.getenv("RIOT_TRANSPORT_MODE", "both").strip().lower()
-
-    with tempfile.TemporaryDirectory(prefix="riot_transport_pick_") as pick_dir:
-        pick_manifest = PatcherManifest(file=manifest_url, path=pick_dir, concurrency_limit=concurrency)
-        target_files = [
-            file
-            for file in pick_manifest.filter_files(flag="zh_CN", pattern="wad.client")
+    concurrency = int(os.getenv("RIOT_TRANSPORT_CONCURRENCY", "16"))
+    rounds = int(os.getenv("RIOT_TRANSPORT_ROUNDS", "1"))
+    assert mode in _MODES and concurrency > 0 and rounds > 0
+    modes = _MODES[mode]
+    module = os.getenv("RIOT_TRANSPORT_NATIVE_MODULE")
+    if "rust" in modes and not module:
+        pytest.fail("Rust 对照需要 RIOT_TRANSPORT_NATIVE_MODULE 指定实验模块")
+    source = os.getenv("RIOT_TRANSPORT_MANIFEST_URL", _DEFAULT_MANIFEST)
+    raw = http_get_bytes(source) if source.startswith(("http://", "https://")) else Path(source).read_bytes()
+    url = os.getenv("RIOT_TRANSPORT_BUNDLE_URL")
+    pattern = os.getenv("RIOT_TRANSPORT_PATTERN", "wad.client")
+    with Manifest(raw, bundle_urls=[url] if url else None, concurrency=concurrency) as manifest:
+        targets = {
+            file.name: file.size
+            for file in manifest.filter_files(flag="zh_CN", pattern=pattern)
             if not file.link and file.size > 0
-        ]
-        target_names = [file.name for file in target_files]
-        planned_bytes = sum(file.size for file in target_files)
-
-    assert target_names, "未筛选出 zh_CN + wad.client 目标文件"
-    print(
-        "\n[TRANSPORT] "
-        f"manifest={manifest_url}\n"
-        f"[TRANSPORT] targets={len(target_names)} planned={planned_bytes / (1024 * 1024):.2f}MB "
-        f"concurrency={concurrency}"
-    )
-
-    aiohttp_result: TransportBenchResult | None = None
-    urllib3_result: TransportBenchResult | None = None
-
-    if mode in ("both", "aiohttp"):
-        aiohttp_result = _run_aiohttp_bench(
-            manifest_url=manifest_url,
-            target_names=target_names,
-            concurrency=concurrency,
-        )
-
-    if mode in ("both", "urllib3"):
-        urllib3_result = _run_urllib3_bench(
-            manifest_url=manifest_url,
-            target_names=target_names,
-            concurrency=concurrency,
-        )
-
-    if mode == "aiohttp":
-        assert aiohttp_result is not None
+        }
+        assert targets, "未筛选出 zh_CN WAD"
+        names = list(targets)
+        planned_bytes = sum(targets.values())
+        plan = plan_download(manifest, names)
+        jobs = [plan.job(i) for i in range(plan.job_count)]
         print(
-            "[TRANSPORT] "
-            f"aiohttp: elapsed={aiohttp_result.elapsed_seconds:.3f}s "
-            f"throughput={aiohttp_result.throughput_mb_per_sec:.2f}MB/s "
-            f"files={aiohttp_result.file_count} jobs={aiohttp_result.job_count} "
-            f"bundles={aiohttp_result.bundle_count} ranges={aiohttp_result.range_count} "
-            f"unique_chunks={aiohttp_result.unique_chunk_count}"
+            f"\n[TRANSPORT] manifest={manifest.manifest_id:016X} targets={len(names)} bytes={planned_bytes} "
+            f"concurrency={concurrency} jobs={len(jobs)} bundles={len({job[0] for job in jobs})} "
+            f"ranges={sum(len(job[2]) for job in jobs)} unique_chunks={plan.chunk_count}",
         )
-        assert aiohttp_result.throughput_mb_per_sec > 0
-        return
 
-    if mode == "urllib3":
-        assert urllib3_result is not None
-        print(
-            "[TRANSPORT] "
-            f"urllib3: elapsed={urllib3_result.elapsed_seconds:.3f}s "
-            f"throughput={urllib3_result.throughput_mb_per_sec:.2f}MB/s "
-            f"files={urllib3_result.file_count} jobs={urllib3_result.job_count} "
-            f"bundles={urllib3_result.bundle_count} ranges={urllib3_result.range_count} "
-            f"unique_chunks={urllib3_result.unique_chunk_count}"
-        )
-        assert urllib3_result.throughput_mb_per_sec > 0
-        return
-
-    assert aiohttp_result is not None
-    assert urllib3_result is not None
-
-    speed_ratio = urllib3_result.throughput_mb_per_sec / max(aiohttp_result.throughput_mb_per_sec, 1e-9)
-    print(
-        "[TRANSPORT] "
-        f"aiohttp: elapsed={aiohttp_result.elapsed_seconds:.3f}s "
-        f"throughput={aiohttp_result.throughput_mb_per_sec:.2f}MB/s "
-        f"files={aiohttp_result.file_count} jobs={aiohttp_result.job_count} "
-        f"bundles={aiohttp_result.bundle_count} ranges={aiohttp_result.range_count} "
-        f"unique_chunks={aiohttp_result.unique_chunk_count}\n"
-        "[TRANSPORT] "
-        f"urllib3: elapsed={urllib3_result.elapsed_seconds:.3f}s "
-        f"throughput={urllib3_result.throughput_mb_per_sec:.2f}MB/s "
-        f"files={urllib3_result.file_count} jobs={urllib3_result.job_count} "
-        f"bundles={urllib3_result.bundle_count} ranges={urllib3_result.range_count} "
-        f"unique_chunks={urllib3_result.unique_chunk_count}\n"
-        "[TRANSPORT] "
-        f"speed_ratio(urllib3/aiohttp)={speed_ratio:.3f}"
-    )
-
-    assert aiohttp_result.file_count == urllib3_result.file_count
-    assert aiohttp_result.downloaded_bytes == urllib3_result.downloaded_bytes
-    assert aiohttp_result.throughput_mb_per_sec > 0
-    assert urllib3_result.throughput_mb_per_sec > 0
+        expected = None
+        for index in range(rounds):
+            shift = index % len(modes)
+            speeds = {}
+            for backend in modes[shift:] + modes[:shift]:
+                directory = tmp_path / f"{index}-{backend}"
+                directory.mkdir()
+                if backend == "rust":
+                    assert module
+                    native = importlib.import_module(module).open_manifest(raw)
+                    started = time.perf_counter()
+                    actual, requests, wire, retries = native.download(
+                        names,
+                        directory,
+                        list(manifest.bundle_urls),
+                        concurrency,
+                    )
+                    elapsed = time.perf_counter() - started
+                    assert actual == jobs, "对照实现的请求计划不一致"
+                else:
+                    elapsed, requests, wire, retries = _python_download(
+                        manifest,
+                        names,
+                        directory,
+                        concurrency,
+                        backend,
+                    )
+                digests = _check_output(directory, targets)
+                if expected is None:
+                    expected = digests
+                assert digests == expected
+                speeds[backend] = planned_bytes / (1024 * 1024) / elapsed
+                assert speeds[backend] > 0 and requests >= len(jobs) and wire >= plan.total_bytes
+                print(
+                    f"[TRANSPORT] round={index + 1} {backend} elapsed={elapsed:.3f}s "
+                    f"throughput={speeds[backend]:.2f}MiB/s requests={requests} bytes={wire} retries={retries}",
+                )
+            if "aiohttp" in speeds:
+                for backend, speed in speeds.items():
+                    if backend != "aiohttp":
+                        print(f"[TRANSPORT] speed_ratio({backend}/aiohttp)={speed / speeds['aiohttp']:.3f}")

@@ -12,7 +12,6 @@ import pytest
 
 from riotmanifest import edge
 from riotmanifest.edge import EdgeSelector
-from riotmanifest.manifest import PatcherBundle
 from riotmanifest.utils.http_client import HttpResponse
 
 MANAGED_HOST = "lol.dyn.riotcdn.net"
@@ -23,11 +22,9 @@ def _make_selector(**kwargs) -> EdgeSelector:
     return EdgeSelector([MANAGED_HOST], PROBE_URL, **kwargs)
 
 
-def _make_bundle(bundle_id: int, chunk_sizes: list[int]) -> PatcherBundle:
-    bundle = PatcherBundle(bundle_id)
-    for index, size in enumerate(chunk_sizes):
-        bundle.add_chunk(chunk_id=bundle_id * 1000 + index, size=size, target_size=size)
-    return bundle
+def _make_bundle(bundle_id: int, chunk_sizes: list[int]) -> types.SimpleNamespace:
+    """只提供探测选择需要的 Bundle 标识和压缩体总量，避免展开每个分片."""
+    return types.SimpleNamespace(id=bundle_id, size=sum(chunk_sizes))
 
 
 class _StubDefaultResolver:
@@ -153,9 +150,9 @@ def test_for_manifest_picks_smallest_bundle_at_least_1mb():
     assert selector._winner_count == 2
 
 
-def test_for_manifest_all_small_picks_largest_with_bundle_url_fallback():
+def test_for_manifest_all_small_picks_largest_with_single_mirror():
     manifest = types.SimpleNamespace(
-        bundle_url="https://cdn.example.com/bundles/",
+        bundle_urls=["https://cdn.example.com/bundles/"],
         bundles=[
             _make_bundle(0xA, [100]),
             _make_bundle(0xB, [300]),
@@ -167,6 +164,7 @@ def test_for_manifest_all_small_picks_largest_with_bundle_url_fallback():
 
     assert selector._hostnames == ("cdn.example.com",)
     assert selector._probe_url == f"https://cdn.example.com/bundles/{0xB:016X}.bundle"
+    assert selector._probe_range_bytes == 300
 
 
 def test_lifecycle_refresh_loop_runs_and_stops(monkeypatch):

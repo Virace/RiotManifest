@@ -1,538 +1,433 @@
-"""基于 manifest 按需提取 WAD 内部文件."""
+"""用固定清单的可定位流读取 WAD；归档规则与条目解压由 league-tools 处理."""
 
 from __future__ import annotations
 
-import re
-from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+import logging
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from os import PathLike
 from pathlib import Path, PurePosixPath
-from typing import Any
-from urllib.parse import urljoin
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, BinaryIO, Generic, TypeVar
 
-import pyzstd
-from league_tools.formats import WAD, WadHeaderAnalyzer
-from loguru import logger
+from riotmanifest.diagnostics import emit, operation_id
+from riotmanifest.errors import ManifestError
+from riotmanifest.game.metadata import expected_manifest_id
+from riotmanifest.manifest import File, Manifest
 
-from riotmanifest.extractor.cache import ChunkCache
-from riotmanifest.manifest import (
-    RETRY_LIMIT,
-    DecompressError,
-    DownloadError,
-    PatcherChunk,
-    PatcherFile,
-    PatcherManifest,
-)
-from riotmanifest.utils.http_client import HttpClientError, http_get_bytes
+if TYPE_CHECKING:
+    from league_tools.formats import WAD
+    from league_tools.formats.wad.parser import WADSection
+
+_T = TypeVar("_T")
+_Targets = Mapping[str, Iterable[str]]
+_Target = tuple[str, str]
 
 
-@dataclass(frozen=True)
-class _PrefetchChunkTask:
-    """描述一次 chunk 预取任务."""
+def require_wad() -> type[WAD]:
+    """首次使用组合功能时加载 WAD，并把缺失依赖与依赖自身损坏区分开.
 
-    wad_file: PatcherFile
-    chunk: PatcherChunk
+    Returns:
+        league-tools 提供的 WAD 类型。
+
+    Raises:
+        ModuleNotFoundError: 没有安装 WAD 功能所需的包。
+    """
+    try:
+        from league_tools.formats import WAD
+    except ModuleNotFoundError as exc:
+        if exc.name != "league_tools":
+            raise
+        raise ModuleNotFoundError(
+            'WAD 与 BIN 功能需要安装可选依赖，请运行 pip install "riotmanifest[wad]"',
+            name="league_tools",
+        ) from None
+    return WAD
 
 
-@dataclass(frozen=True)
-class _WADExtractTask:
-    """描述一个待提取的 WAD 任务."""
+@dataclass(frozen=True, slots=True)
+class WADHeader:
+    """脱离底层流的 WAD 目录快照，保留重复条目和原始顺序."""
 
-    wad_filename: str
-    wad_file: PatcherFile
-    wad_header: WAD
-    resolved_targets: list[tuple[str, Any]]
+    version: tuple[int, ...]
+    files: tuple[WADSection, ...]
+
+    @staticmethod
+    def get_hash(path: str) -> int:
+        """使用归档库的路径规则计算哈希.
+
+        Args:
+            path: WAD 内部路径。
+
+        Returns:
+            无符号 64 位路径哈希。
+        """
+        return require_wad().get_hash(path)
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionFailure:
+    """提取失败的目标及原因，context 保留区间读取层的诊断字段."""
+
+    wad: str = field(repr=False)
+    path: str | None = field(repr=False)
+    code: str
+    stage: str
+    retryable: bool
+    context: dict[str, Any]
+
+    @classmethod
+    def from_error(
+        cls, wad: str, path: str | None, error: ManifestError, **context: Any
+    ) -> ExtractionFailure:
+        """将错误与批次中的原始请求关联.
+
+        Args:
+            wad: 请求的 WAD 名称。
+            path: 请求的内部路径，目录级操作可以为空。
+            error: 带有结构化上下文的原始错误。
+            **context: 当前批次的标识。已有的底层请求和操作标识优先保留。
+
+        Returns:
+            可序列化的失败记录。
+        """
+        return cls(wad, path, error.code, error.stage, error.retryable, context | error.context)
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionResult(Generic[_T]):
+    """按 WAD 和内部路径索引的结果，失败项的值为空且逐项记录原因."""
+
+    files: dict[str, dict[str, _T | None]] = field(repr=False)
+    failures: tuple[ExtractionFailure, ...]
+
+
+def _plan_outputs(root: Path, targets: _Targets) -> tuple[dict[_Target, str], dict[_Target, ManifestError]]:
+    """先检查整个批次，再读取任何条目，避免同名结果和文件、目录冲突依赖输入顺序."""
+    from riotmanifest.downloader.staging import safe_output, validate_name
+
+    names: dict[_Target, str] = {}
+    rejected: dict[_Target, ManifestError] = {}
+    owners: dict[str, list[_Target]] = {}
+    for wad, paths in targets.items():
+        scope = wad.replace("\\", "/").rsplit("/", 1)[-1]
+        for path in paths:
+            target = (wad, path)
+            # 避免先做 resolve 或 Path 归一化而隐藏目录跳转、绝对路径和链接。
+            name = scope + "/" + path.replace("\\", "/")
+            try:
+                validate_name(name)
+            except ManifestError as exc:
+                rejected[target] = ManifestError("invalid_output_path", "wad_write", cause=exc.code)
+                continue
+            names[target] = name
+            owners.setdefault(name.casefold(), []).append(target)
+
+    conflicts = {key for key, items in owners.items() if len(items) > 1}
+    for key in owners:
+        for parent in PurePosixPath(key).parents:
+            if parent.as_posix() in owners:
+                conflicts.update((key, parent.as_posix()))
+    for target, name in names.items():
+        if name.casefold() in conflicts:
+            rejected[target] = ManifestError("duplicate_target", "wad_write")
+            continue
+        try:
+            safe_output(root, name)
+        except ManifestError as exc:
+            rejected[target] = ManifestError("invalid_output_path", "wad_write", cause=exc.code)
+        except OSError as exc:
+            rejected[target] = ManifestError("wad_write_failed", "wad_write", cause=type(exc).__name__)
+    return names, rejected
 
 
 class WADExtractor:
-    """按需提取 WAD 内部小文件，避免整包下载.
-
-    该提取器适合“少量目标文件”场景，尤其是批量提取多个小文件。
-    当单个 WAD 目标文件过多时，整体请求与计算开销会明显升高，
-    更建议先下载完整 WAD 再本地提取。
-    """
-
-    V3_HEADER_MINI_SIZE = 4 + 268 + 4
-    DEFAULT_PREFETCH_CHUNK_CONCURRENCY = 16
-    DEFAULT_RECOMMENDED_MAX_TARGETS_PER_WAD = 120
+    """在一个固定版本的 Manifest 上按需打开 WAD 和其内部条目."""
 
     def __init__(
         self,
-        manifest: PatcherManifest,
-        bundle_url: str | None = None,
-        cache_max_bytes: int = 128 * 1024 * 1024,
-        cache_max_entries: int = 512,
-        retry_limit: int = RETRY_LIMIT,
-        prefetch_chunk_concurrency: int = DEFAULT_PREFETCH_CHUNK_CONCURRENCY,
-        recommended_max_targets_per_wad: int = DEFAULT_RECOMMENDED_MAX_TARGETS_PER_WAD,
-    ):
-        """初始化 WAD 提取器。.
+        manifest: Manifest | str | PathLike[str] | bytes,
+        **manifest_options: Any,
+    ) -> None:
+        """复用已有清单或从原始输入打开新清单.
 
         Args:
-            manifest: manifest 实例。
-            bundle_url: bundle 基础 URL；为 None 时使用 manifest 内的默认值。
-            cache_max_bytes: chunk 解压缓存最大字节数，0 表示禁用缓存。
-            cache_max_entries: chunk 解压缓存最大条目数，0 表示禁用缓存。
-            retry_limit: 单个 chunk 下载重试次数。
-            prefetch_chunk_concurrency: 批量提取时的 chunk 预取并发数，<=1 时禁用预取。
-            recommended_max_targets_per_wad: 单个 WAD 建议提取的最大目标文件数。
-                超过该值会给出告警，并跳过并发预取。
+            manifest: 现有清单、路径、URL 或 RMAN 原始字节。
+            **manifest_options: 新建清单时传给 Manifest 的读取选项。
 
         Raises:
-            TypeError: 传入对象不是 PatcherManifest 时抛出。
+            ModuleNotFoundError: 未安装可选 WAD 依赖。
+            TypeError: 已有清单重复配置读取选项，或输入类型不符。
         """
-        if not isinstance(manifest, PatcherManifest):
-            raise TypeError("manifest 必须是 PatcherManifest 实例")
-
-        self.manifest = manifest
-        self.bundle_url = bundle_url
-        self.retry_limit = max(1, retry_limit)
-        self.prefetch_chunk_concurrency = max(1, prefetch_chunk_concurrency)
-        self.recommended_max_targets_per_wad = max(1, recommended_max_targets_per_wad)
-        self._cache = ChunkCache(
-            max_bytes=cache_max_bytes,
-            max_entries=cache_max_entries,
-        )
-
-        logger.debug(
-            "WADExtractor 初始化完成: manifest={}, bundle_url={}, "
-            "cache_max_entries={}, cache_max_bytes={}, prefetch_chunk_concurrency={}, "
-            "recommended_max_targets_per_wad={}",
-            getattr(self.manifest, "file", None),
-            self.bundle_url,
-            self._cache.max_entries,
-            self._cache.max_bytes,
-            self.prefetch_chunk_concurrency,
-            self.recommended_max_targets_per_wad,
-        )
+        if not isinstance(manifest, (Manifest, str, PathLike, bytes)):
+            raise TypeError("需要 Manifest 实例、清单路径、URL 或 RMAN 字节")
+        self._wad = require_wad()
+        if isinstance(manifest, Manifest):
+            if manifest_options:
+                raise TypeError("读取选项应在创建 Manifest 时指定")
+            self.manifest = manifest
+            self._owned = False
+        else:
+            if "expected_id" not in manifest_options:
+                manifest_options["expected_id"] = expected_manifest_id(manifest)
+            self.manifest = Manifest(manifest, **manifest_options)
+            self._owned = True
+        self._closed = False
 
     def __enter__(self) -> WADExtractor:
-        """进入上下文并返回当前提取器实例."""
+        """进入提取上下文."""
+        self._check_open()
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        """退出上下文并释放缓存资源."""
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """退出上下文，释放自主打开的清单."""
         self.close()
 
-    def close(self):
-        """释放提取器持有的缓存资源。."""
-        self.clear_cache()
+    def _check_open(self) -> None:
+        """拒绝在提取器关闭后继续发起读取，即使借用的清单仍有效."""
+        if self._closed:
+            raise ManifestError("closed", "wad_open", manifest_id=self.manifest.manifest_id)
 
-    def clear_cache(self):
-        """清空 chunk 解压缓存。."""
-        self._cache.clear()
+    def close(self) -> None:
+        """关闭提取器，保留调用方传入的 Manifest 及其共享缓存."""
+        if not self._closed and self._owned:
+            self.manifest.close()
+        self._closed = True
 
-    def cache_stats(self) -> dict[str, int]:
-        """返回缓存统计信息。."""
-        return self._cache.stats()
-
-    def _cache_get(self, key: tuple[int, int]) -> bytes | None:
-        return self._cache.get(key)
-
-    def _cache_put(self, key: tuple[int, int], data: bytes):
-        self._cache.put(key, data)
-
-    def _chunk_cache_key(self, chunk: PatcherChunk) -> tuple[int, int]:
-        return chunk.bundle.bundle_id, chunk.chunk_id
-
-    def _download_chunk_bytes(self, wad_file: PatcherFile, chunk: PatcherChunk) -> bytes:
-        """下载并解压单个 chunk（带有界缓存）。."""
-        cache_key = self._chunk_cache_key(chunk)
-        cached = self._cache_get(cache_key)
-        if cached is not None:
-            return cached
-
-        if chunk.size <= 0:
-            return b""
-
-        bundle_base_url = self.bundle_url or wad_file.manifest.bundle_url
-        bundle_url = urljoin(bundle_base_url, f"{chunk.bundle.bundle_id:016X}.bundle")
-        headers = {"Range": f"bytes={chunk.offset}-{chunk.offset + chunk.size - 1}"}
-
-        content = b""
-        for attempt in range(self.retry_limit):
-            try:
-                content = http_get_bytes(bundle_url, headers=headers)
-                if len(content) != chunk.size:
-                    raise DownloadError(
-                        f"下载 chunk 失败: chunk_id={chunk.chunk_id:016X}, "
-                        f"expected={chunk.size}, actual={len(content)}"
-                    )
-                break
-            except HttpClientError as exc:
-                if attempt == self.retry_limit - 1:
-                    raise DownloadError(
-                        f"下载 chunk 失败: chunk_id={chunk.chunk_id:016X}, retries={self.retry_limit}"
-                    ) from exc
-
-        try:
-            decompressed = pyzstd.decompress(content)
-        except pyzstd.ZstdError as exc:
-            raise DecompressError(
-                f"解压 chunk 失败: chunk_id={chunk.chunk_id:016X}, bundle_id={chunk.bundle.bundle_id:016X}"
-            ) from exc
-
-        if len(decompressed) != chunk.target_size:
-            raise DecompressError(
-                f"chunk 解压大小不匹配: chunk_id={chunk.chunk_id:016X}, "
-                f"expected={chunk.target_size}, actual={len(decompressed)}"
+    def _find_file(self, name: str) -> File:
+        """优先匹配完整路径；忽略大小写或只给文件名时必须唯一命中."""
+        exact = self.manifest.files.get(name)
+        if exact is not None:
+            return exact
+        key = name.replace("\\", "/").casefold()
+        matches = [
+            path
+            for path in self.manifest.files
+            if path.casefold() == key or ("/" not in key and path.rsplit("/", 1)[-1].casefold() == key)
+        ]
+        if len(matches) != 1:
+            code = "wad_not_found" if not matches else "ambiguous_wad"
+            raise ManifestError(
+                code, "wad_lookup", manifest_id=self.manifest.manifest_id, actual=len(matches)
             )
+        return self.manifest.files[matches[0]]
 
-        hash_type = wad_file.chunk_hash_types.get(chunk.chunk_id, 0)
-        wad_file.manifest.validate_chunk_hash(
-            chunk_data=decompressed,
-            chunk_id=chunk.chunk_id,
-            hash_type=hash_type,
-        )
+    @contextmanager
+    def open_wad(self, wad: str | File) -> Iterator[WAD]:
+        """打开可按条目读取的 WAD，离开上下文时释放其流.
 
-        self._cache_put(cache_key, decompressed)
-        return decompressed
+        Args:
+            wad: 清单中的文件、完整路径或唯一文件名。
 
-    @staticmethod
-    def _collect_chunks_for_range(wad_file: PatcherFile, start: int, length: int) -> tuple[list[PatcherChunk], int]:
-        """根据 WAD 内偏移区间挑选 chunks，并返回切片起点。."""
-        if start < 0 or length < 0:
-            raise ValueError(f"无效区间: start={start}, length={length}")
-        if length == 0:
-            return [], 0
+        Yields:
+            league-tools WAD 对象，支持 find_entries、get_entry 和 open_entry。
 
-        end = start + length
-        if end > wad_file.size:
-            raise ValueError(f"区间超出文件大小: end={end}, file_size={wad_file.size}")
-
-        selected: list[PatcherChunk] = []
-        chunk_begin = 0
-        first_chunk_start = 0
-
-        for chunk in wad_file.chunks:
-            chunk_end = chunk_begin + chunk.target_size
-
-            if chunk_end > start and chunk_begin < end:
-                if not selected:
-                    first_chunk_start = chunk_begin
-                selected.append(chunk)
-            if chunk_begin >= end:
-                break
-
-            chunk_begin = chunk_end
-
-        if not selected:
-            raise ValueError(f"未匹配到区间 chunks: start={start}, length={length}")
-
-        slice_start = start - first_chunk_start
-        return selected, slice_start
-
-    def _read_wad_file_range(self, wad_file: PatcherFile, start: int, length: int) -> bytes:
-        """按 WAD 文件偏移读取解压后的字节区间。."""
-        if length == 0:
-            return b""
-
-        selected, slice_start = self._collect_chunks_for_range(wad_file, start=start, length=length)
-        raw = b"".join(self._download_chunk_bytes(wad_file, chunk) for chunk in selected)
-        slice_end = slice_start + length
-        if slice_end > len(raw):
-            raise DecompressError(
-                f"区间切片越界: start={start}, length={length}, slice_end={slice_end}, raw_len={len(raw)}"
-            )
-        return raw[slice_start:slice_end]
-
-    def _resolve_path_hash(self, wad_header: WAD, inner_path: str) -> int:
-        hash_func = getattr(wad_header, "_get_hash_for_path", None)
-        if callable(hash_func):
-            return hash_func(inner_path)
-        return WAD.get_hash(inner_path)
-
-    @staticmethod
-    def _section_id(section: Any) -> tuple[int, int]:
-        """构建 section 的稳定标识，用于去重。."""
-        return int(section.offset), int(section.compressed_size)
-
-    def _collect_unique_chunks_for_sections(self, wad_file: PatcherFile, sections: Iterable[Any]) -> list[PatcherChunk]:
-        """根据 section 列表计算并去重所需 chunk 集合。."""
-        chunk_index: dict[int, PatcherChunk] = {}
-        visited_sections: set[tuple[int, int]] = set()
-        for section in sections:
-            section_id = self._section_id(section)
-            if section_id in visited_sections:
-                continue
-            visited_sections.add(section_id)
-
-            section_chunks, _ = self._collect_chunks_for_range(
-                wad_file,
-                start=section.offset,
-                length=section.compressed_size,
-            )
-            for chunk in section_chunks:
-                chunk_index.setdefault(chunk.chunk_id, chunk)
-        return list(chunk_index.values())
-
-    def _prefetch_chunk_tasks(self, chunk_tasks: list[_PrefetchChunkTask]) -> None:
-        """并发执行 chunk 预取任务，填充缓存以加速后续提取。."""
-        if not chunk_tasks:
-            return
-
-        worker_count = min(self.prefetch_chunk_concurrency, len(chunk_tasks))
-        if worker_count <= 1:
-            for task in chunk_tasks:
-                self._download_chunk_bytes(task.wad_file, task.chunk)
-            return
-
-        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="wad-prefetch") as executor:
-            future_to_task = {
-                executor.submit(self._download_chunk_bytes, task.wad_file, task.chunk): task
-                for task in chunk_tasks
-            }
-            for future in as_completed(future_to_task):
-                task = future_to_task[future]
-                try:
-                    future.result()
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "chunk 预取失败，后续将按需重试: chunk_id={:016X}, bundle_id={:016X}, error={}",
-                        task.chunk.chunk_id,
-                        task.chunk.bundle.bundle_id,
-                        exc,
-                    )
-
-    def _prefetch_chunks(self, wad_file: PatcherFile, chunks: list[PatcherChunk]) -> None:
-        """并发预取并解压单个 WAD 所需 chunk。."""
-        chunk_tasks = [_PrefetchChunkTask(wad_file=wad_file, chunk=chunk) for chunk in chunks]
-        self._prefetch_chunk_tasks(chunk_tasks)
-
-    def _prepare_prefetch(self, wad_file: PatcherFile, sections: list[Any]) -> None:
-        """在批量小文件提取前预热 chunk 缓存。."""
-        if len(sections) <= 1:
-            return
-
-        if len(sections) > self.recommended_max_targets_per_wad:
-            logger.warning(
-                "单个 WAD 目标文件过多({})，当前按需提取方式不建议用于大批量文件；"
-                "建议先下载完整 WAD 再本地提取。此次将跳过并发预取。",
-                len(sections),
-            )
-            return
-
-        needed_chunks = self._collect_unique_chunks_for_sections(wad_file, sections)
-        logger.debug(
-            "开始预取 WAD chunk: wad_file={}, targets={}, unique_chunks={}, concurrency={}",
-            wad_file.name,
-            len(sections),
-            len(needed_chunks),
-            self.prefetch_chunk_concurrency,
-        )
-        self._prefetch_chunks(wad_file, needed_chunks)
-
-    def _collect_global_prefetch_tasks(self, tasks: list[_WADExtractTask]) -> list[_PrefetchChunkTask]:
-        """汇总多个 WAD 的预取任务，按 chunk 做全局去重。."""
-        task_index: dict[tuple[int, int], _PrefetchChunkTask] = {}
-
-        for task in tasks:
-            sections = [section for _, section in task.resolved_targets]
-            if len(sections) <= 1:
-                continue
-            if len(sections) > self.recommended_max_targets_per_wad:
-                logger.warning(
-                    "单个 WAD 目标文件过多({})，当前按需提取方式不建议用于大批量文件；"
-                    "建议先下载完整 WAD 再本地提取。此次将跳过并发预取: {}",
-                    len(sections),
-                    task.wad_filename,
-                )
-                continue
-
-            try:
-                needed_chunks = self._collect_unique_chunks_for_sections(task.wad_file, sections)
-            except ValueError as exc:
-                logger.warning(
-                    "构建 WAD 预取任务失败，跳过该 WAD 的全局预取: {}, error={}",
-                    task.wad_filename,
-                    exc,
-                )
-                continue
-
-            for chunk in needed_chunks:
-                cache_key = self._chunk_cache_key(chunk)
-                task_index.setdefault(
-                    cache_key,
-                    _PrefetchChunkTask(
-                        wad_file=task.wad_file,
-                        chunk=chunk,
-                    ),
-                )
-        return list(task_index.values())
-
-    def _prepare_global_prefetch(self, tasks: list[_WADExtractTask]) -> None:
-        """在提取前构建跨 WAD 全局 chunk 池并并发预热缓存。."""
-        prefetch_tasks = self._collect_global_prefetch_tasks(tasks)
-        if not prefetch_tasks:
-            return
-
-        logger.debug(
-            "开始全局预取 WAD chunk: wads={}, unique_chunks={}, concurrency={}",
-            len(tasks),
-            len(prefetch_tasks),
-            self.prefetch_chunk_concurrency,
-        )
-        self._prefetch_chunk_tasks(prefetch_tasks)
-
-    def _find_wad_file(self, wad_filename: str) -> PatcherFile | None:
-        target = wad_filename.lower()
-        for file in self.manifest.files.values():
-            if file.name.lower() == target:
-                return file
-
-        escaped = re.escape(wad_filename)
-        matches = list(self.manifest.filter_files(pattern=escaped))
-        if not matches:
-            return None
-        return matches[0]
-
-    def _build_disk_output_path(self, output_dir: Path, wad_filename: str, inner_path: str) -> Path:
-        wad_scope = (output_dir / Path(wad_filename).name).resolve()
-        normalized_inner = PurePosixPath(inner_path.replace("\\", "/"))
-        if normalized_inner.is_absolute():
-            raise ValueError(f"不允许绝对路径: {inner_path}")
-
-        output_path = wad_scope.joinpath(*normalized_inner.parts).resolve()
-        if output_path == wad_scope or wad_scope in output_path.parents:
-            return output_path
-        raise ValueError(f"不允许越界路径: {inner_path}")
-
-    def _resolve_wad_extract_tasks(
-        self,
-        wad_file_paths: dict[str, list[str]],
-        results: dict[str, dict[str, bytes | str | None]],
-    ) -> list[_WADExtractTask]:
-        """解析 WAD 头与目标 section，构建后续提取任务列表。."""
-        tasks: list[_WADExtractTask] = []
-
-        for wad_filename, target_paths in wad_file_paths.items():
-            results[wad_filename] = {}
-            logger.debug("处理 WAD: {}, 目标数量={}", wad_filename, len(target_paths))
-            wad_file = self._find_wad_file(wad_filename)
-            if wad_file is None:
-                logger.error("未找到 WAD 文件: {}", wad_filename)
-                for target_path in target_paths:
-                    results[wad_filename][target_path] = None
-                continue
-
-            try:
-                wad_header = self.get_wad_header(wad_file)
-            except (DownloadError, DecompressError, ValueError) as exc:
-                logger.error("读取 WAD 头失败: {}, error={}", wad_filename, exc)
-                for target_path in target_paths:
-                    results[wad_filename][target_path] = None
-                continue
-
-            section_map = {section.path_hash: section for section in wad_header.files}
-            resolved_targets: list[tuple[str, Any]] = []
-            for target_path in target_paths:
-                path_hash = self._resolve_path_hash(wad_header, target_path)
-                section = section_map.get(path_hash)
-                if section is None:
-                    logger.warning("WAD 内未找到路径: {} -> {}", wad_filename, target_path)
-                    results[wad_filename][target_path] = None
-                    continue
-                resolved_targets.append((target_path, section))
-
-            tasks.append(
-                _WADExtractTask(
-                    wad_filename=wad_filename,
-                    wad_file=wad_file,
-                    wad_header=wad_header,
-                    resolved_targets=resolved_targets,
-                )
-            )
-        return tasks
-
-    def _extract_wad_targets(
-        self,
-        task: _WADExtractTask,
-        output_dir: Path | None,
-        results: dict[str, dict[str, bytes | str | None]],
-    ) -> None:
-        """执行单个 WAD 任务并写回提取结果。."""
-        for target_path, section in task.resolved_targets:
-            try:
-                compressed_data = self._read_wad_file_range(
-                    wad_file=task.wad_file,
-                    start=section.offset,
-                    length=section.compressed_size,
-                )
-                data = task.wad_header.extract_by_section(section, "", raw=True, data=compressed_data)
-            except (DownloadError, DecompressError, ValueError) as exc:
-                logger.error("提取失败: {} -> {}, error={}", task.wad_filename, target_path, exc)
-                results[task.wad_filename][target_path] = None
-                continue
-
-            if output_dir is None:
-                results[task.wad_filename][target_path] = data
-                continue
-            if data is None:
-                results[task.wad_filename][target_path] = None
-                continue
-
-            try:
-                output_path = self._build_disk_output_path(output_dir, task.wad_filename, target_path)
-            except ValueError as exc:
-                logger.error("输出路径非法: {} -> {}, error={}", task.wad_filename, target_path, exc)
-                results[task.wad_filename][target_path] = None
-                continue
-
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_bytes(data)
-            results[task.wad_filename][target_path] = str(output_path)
-
-    def _extract_files_impl(
-        self,
-        wad_file_paths: dict[str, list[str]],
-        output_dir: Path | None,
-    ) -> dict[str, dict[str, bytes | str | None]]:
-        results: dict[str, dict[str, bytes | str | None]] = {}
-        logger.info("开始提取 WAD 文件内容")
-
-        tasks = self._resolve_wad_extract_tasks(wad_file_paths, results)
-        self._prepare_global_prefetch(tasks)
-
-        for task in tasks:
-            self._extract_wad_targets(
-                task=task,
-                output_dir=output_dir,
-                results=results,
-            )
-
-        logger.info("完成 WAD 文件提取")
-        return results
-
-    def extract_files(self, wad_file_paths: dict[str, list[str]]) -> dict[str, dict[str, bytes | None]]:
-        """提取多个 WAD 内部文件并返回 bytes.
-
-        注意：
-            该接口面向“少量小文件”的按需提取场景。
-            若单个 WAD 的目标文件数量过多，建议改为先下载完整 WAD 后本地提取。
+        Raises:
+            ManifestError: WAD 不唯一、不存在、读取失败或目录损坏。
         """
-        raw_results = self._extract_files_impl(wad_file_paths=wad_file_paths, output_dir=None)
-        return raw_results  # type: ignore[return-value]
+        self._check_open()
+        file = self._find_file(wad) if isinstance(wad, str) else wad
+        with self.manifest.open(file) as source:
+            try:
+                archive = self._wad(source)
+            except (ValueError, EOFError, OSError) as exc:
+                raise ManifestError(
+                    "invalid_wad",
+                    "wad_header",
+                    manifest_id=self.manifest.manifest_id,
+                    file_index=file.index,
+                    cause=type(exc).__name__,
+                ) from None
+            with archive:
+                yield archive
+
+    @staticmethod
+    def _lookup(archive: WAD, path: str | int) -> WADSection:
+        """只接受唯一条目，避免同哈希后出现的记录静默覆盖前一条."""
+        try:
+            return archive.get_entry(path)
+        except KeyError:
+            raise ManifestError("wad_entry_not_found", "wad_lookup") from None
+        except ValueError:
+            raise ManifestError("ambiguous_wad_entry", "wad_lookup") from None
+
+    @contextmanager
+    def open_entry(self, wad: str | File, path: str | int) -> Iterator[BinaryIO]:
+        """在 WAD 内打开一个可定位的逻辑条目，适合交给 WPK、BNK 等读取器.
+
+        Args:
+            wad: 清单中的 WAD 文件或路径。
+            path: 包内路径或 64 位路径哈希。
+
+        Yields:
+            仅在该上下文中有效的条目流。
+
+        Raises:
+            ManifestError: 不能唯一定位条目、无法打开归档或读取失败。
+        """
+        self._check_open()
+        file = self._find_file(wad) if isinstance(wad, str) else wad
+        with self.open_wad(file) as archive:
+            try:
+                entry = self._lookup(archive, path)
+            except ManifestError as exc:
+                raise exc.with_context(manifest_id=self.manifest.manifest_id, file_index=file.index) from None
+            try:
+                stream = archive.open_entry(entry)
+            except ManifestError:
+                raise
+            except Exception as exc:
+                raise ManifestError(
+                    "invalid_wad_entry",
+                    "wad_open",
+                    path_hash=entry.path_hash,
+                    cause=type(exc).__name__,
+                    manifest_id=self.manifest.manifest_id,
+                    file_index=file.index,
+                ) from None
+            with stream:
+                yield stream
+
+    def get_wad_header(self, wad_file: str | File) -> WADHeader:
+        """读取 WAD 目录，返回后立即释放底层流.
+
+        Args:
+            wad_file: 清单中的 WAD 文件或路径。
+
+        Returns:
+            保持原始顺序的目录快照。
+
+        Raises:
+            ManifestError: 无法打开或读取目录。
+        """
+        with self.open_wad(wad_file) as wad:
+            return WADHeader(tuple(wad.version), tuple(wad.files))
+
+    def extract_files(self, wad_file_paths: _Targets) -> ExtractionResult[bytes]:
+        """完整读取少量指定条目.
+
+        Args:
+            wad_file_paths: WAD 路径到内部路径序列的映射。
+
+        Returns:
+            内存字节与逐项失败记录。
+
+        Raises:
+            ManifestError: 提取器已经关闭。
+        """
+        return self._extract(wad_file_paths, lambda _wad, _path, data: data)
 
     def extract_files_to_disk(
         self,
-        wad_file_paths: dict[str, list[str]],
-        output_dir: str,
-    ) -> dict[str, dict[str, str | None]]:
-        """提取多个 WAD 内部文件并写入磁盘.
+        wad_file_paths: _Targets,
+        output_dir: str | PathLike[str],
+    ) -> ExtractionResult[Path]:
+        """逐条写到指定目录，不在内存中保留所有已提取的数据.
 
-        注意：
-            该接口面向“少量小文件”的按需提取场景。
-            若单个 WAD 的目标文件数量过多，建议改为先下载完整 WAD 后本地提取。
+        Args:
+            wad_file_paths: WAD 路径到内部路径序列的映射。
+            output_dir: 存放各 WAD 同名子目录的根目录。
+
+        Returns:
+            已写入的绝对路径与逐项失败记录。
+
+        Raises:
+            ManifestError: 提取器已经关闭。
         """
-        disk_results = self._extract_files_impl(wad_file_paths=wad_file_paths, output_dir=Path(output_dir))
-        return disk_results  # type: ignore[return-value]
+        from riotmanifest.downloader.staging import Staging
 
-    def get_wad_header(self, wad_file: PatcherFile) -> WAD:
-        """读取并解析 WAD 头部信息。."""
-        mini_size = min(self.V3_HEADER_MINI_SIZE, wad_file.size)
-        wad_header_data = self._read_wad_file_range(wad_file, start=0, length=mini_size)
-        header_analyzer = WadHeaderAnalyzer(wad_header_data)
+        self._check_open()
+        root = Path(output_dir).absolute()
+        targets = {wad: tuple(dict.fromkeys(paths)) for wad, paths in wad_file_paths.items()}
+        names, rejected = _plan_outputs(root, targets)
 
-        header_size = min(max(header_analyzer.header_size, mini_size), wad_file.size)
-        wad_header_data = self._read_wad_file_range(wad_file, start=0, length=header_size)
-        return WAD(wad_header_data)
+        def save(wad: str, path: str, data: bytes) -> Path:
+            """每次提交前重新检查目标路径和临时文件身份，失败时保留原文件."""
+            name = names[wad, path]
+            with Staging(root) as staging:
+                staging.stage(name, len(data)).write_bytes(data)
+                staging.commit(name)
+            return root / name
+
+        return self._extract(targets, save, rejected)
+
+    def _extract(
+        self,
+        targets: _Targets,
+        store: Callable[[str, str, bytes], _T],
+        rejected: Mapping[_Target, ManifestError] | None = None,
+    ) -> ExtractionResult[_T]:
+        """每份 WAD 只打开一次。目录失败归属到该包，条目失败不影响同批其他目标."""
+        self._check_open()
+        operation = operation_id()
+        results: dict[str, dict[str, _T | None]] = {}
+        failures: list[ExtractionFailure] = []
+        context = {"manifest_id": self.manifest.manifest_id, "operation_id": operation, "batch_id": operation}
+        for name, paths in targets.items():
+            values: dict[str, _T | None] = dict.fromkeys(paths)
+            results[name] = values
+            pending = []
+            for path in values:
+                if rejected and (name, path) in rejected:
+                    failures.append(ExtractionFailure.from_error(name, path, rejected[name, path], **context))
+                else:
+                    pending.append(path)
+            if not pending:
+                continue
+
+            try:
+                file = self._find_file(name)
+                with self.open_wad(file) as archive:
+                    for path in pending:
+                        try:
+                            entry = self._lookup(archive, path)
+                            data = _read_entry(archive, entry)
+                            values[path] = store(name, path, data)
+                        except ManifestError as exc:
+                            failures.append(
+                                ExtractionFailure.from_error(
+                                    name, path, exc, file_index=file.index, **context
+                                )
+                            )
+                        except OSError as exc:
+                            error = ManifestError("wad_write_failed", "wad_write", cause=type(exc).__name__)
+                            failures.append(
+                                ExtractionFailure.from_error(
+                                    name, path, error, file_index=file.index, **context
+                                )
+                            )
+            except ManifestError as exc:
+                failures.extend(ExtractionFailure.from_error(name, path, exc, **context) for path in pending)
+
+        # 底层读取器已记录网络与校验错误；此处只在有归档层失败时汇总一次。
+        local_failure = any(item.stage.startswith("wad_") or item.stage == "staging" for item in failures)
+        emit(
+            "extractor",
+            logging.ERROR if local_failure else logging.INFO,
+            "extraction_completed",
+            operation_id=operation,
+            stage="wad_extract",
+            manifest_id=self.manifest.manifest_id,
+            requested=sum(len(paths) for paths in results.values()),
+            failed=len(failures),
+        )
+        return ExtractionResult(results, tuple(failures))
+
+
+def _read_entry(archive: WAD, entry: WADSection) -> bytes:
+    """按归档库约定读取并校验整个条目，原样保留底层 RMAN 错误."""
+    try:
+        return archive.read_entry(entry)
+    except ManifestError:
+        raise
+    except Exception as exc:
+        # WAD 的多种压缩后端没有共用异常基类，错误文本可能包含文件正文。
+        raise ManifestError(
+            "invalid_wad_entry", "wad_decode", path_hash=entry.path_hash, cause=type(exc).__name__
+        ) from None

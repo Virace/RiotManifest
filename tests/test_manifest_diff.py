@@ -6,64 +6,32 @@ import json
 from dataclasses import dataclass
 
 import pytest
+from rman_sample import build_manifest
 
 from riotmanifest.diff import diff_manifests, diff_wad_headers
 from riotmanifest.extractor.wad_extractor import WADExtractor
-from riotmanifest.manifest import PatcherBundle, PatcherFile, PatcherManifest
+from riotmanifest.manifest import File, Manifest
 
 
-def _make_manifest_stub(name: str) -> PatcherManifest:
-    manifest = object.__new__(PatcherManifest)
-    manifest.file = f"{name}.manifest"
-    manifest.path = ""
-    manifest.bundle_url = "https://example.invalid/bundles/"
-    manifest.bundles = []
-    manifest.chunks = {}
-    manifest.flags = {}
-    manifest.files = {}
-    return manifest
-
-
-def _add_file(
-    manifest: PatcherManifest,
-    *,
-    name: str,
-    chunk_ids: list[int],
-    size: int | None = None,
-    flags: list[str] | None = None,
-    link: str = "",
-    bundle_id: int = 0x1001,
-) -> PatcherFile:
-    bundle = PatcherBundle(bundle_id)
-    for chunk_id in chunk_ids:
-        bundle.add_chunk(chunk_id=chunk_id, size=1, target_size=1)
-    file_size = size if size is not None else max(1, len(chunk_ids))
-    file = PatcherFile(
-        name=name,
-        size=file_size,
-        link=link,
-        flags=flags,
-        chunks=bundle.chunks,
-        manifest=manifest,
-        chunk_hash_types={chunk_id: 0 for chunk_id in chunk_ids},
+def _manifest(
+    identity: int, entries: dict[str, bytes], flags: dict[str, list[str]] | None = None, *, algorithm: int = 4
+) -> Manifest:
+    """用各路径的独立明文构建同大小、不同内容或迁移路径的清单对."""
+    raw, _ = build_manifest(
+        {name: [data] for name, data in entries.items()}, manifest_id=identity, flags=flags, hash_type=algorithm
     )
-    manifest.files[name] = file
-    return file
+    return Manifest(raw)
 
 
 def test_diff_manifests_detects_changed_added_removed_and_move():
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
 
-    _add_file(old_manifest, name="DATA/keep.bin", chunk_ids=[0x01], bundle_id=0x2001)
-    _add_file(old_manifest, name="DATA/change.bin", chunk_ids=[0x02], bundle_id=0x2002)
-    _add_file(old_manifest, name="DATA/remove.bin", chunk_ids=[0x03], bundle_id=0x2003)
-    _add_file(old_manifest, name="DATA/moved/old_path.bin", chunk_ids=[0x04], bundle_id=0x2004)
-
-    _add_file(new_manifest, name="DATA/keep.bin", chunk_ids=[0x01], bundle_id=0x3001)
-    _add_file(new_manifest, name="DATA/change.bin", chunk_ids=[0x22], bundle_id=0x3002)
-    _add_file(new_manifest, name="DATA/add.bin", chunk_ids=[0x33], bundle_id=0x3003)
-    _add_file(new_manifest, name="DATA/moved/new_path.bin", chunk_ids=[0x04], bundle_id=0x3004)
+    old_manifest = _manifest(
+        1,
+        {"DATA/keep.bin": b"a", "DATA/change.bin": b"b", "DATA/remove.bin": b"c", "DATA/moved/old_path.bin": b"d"},
+    )
+    new_manifest = _manifest(
+        2, {"DATA/keep.bin": b"a", "DATA/change.bin": b"e", "DATA/add.bin": b"f", "DATA/moved/new_path.bin": b"d"}
+    )
 
     report = diff_manifests(old_manifest, new_manifest, include_unchanged=True)
 
@@ -83,39 +51,16 @@ def test_diff_manifests_detects_changed_added_removed_and_move():
 
 
 def test_diff_manifests_supports_flags_and_targets():
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
 
-    _add_file(old_manifest, name="DATA/common.bin", chunk_ids=[0x10], bundle_id=0x4001)
-    _add_file(new_manifest, name="DATA/common.bin", chunk_ids=[0x10], bundle_id=0x5001)
-
-    _add_file(
-        old_manifest,
-        name="DATA/lang.zh.bin",
-        chunk_ids=[0x11],
-        flags=["zh_CN"],
-        bundle_id=0x4002,
+    old_manifest = _manifest(
+        1,
+        {"DATA/common.bin": b"a", "DATA/lang.zh.bin": b"b", "DATA/lang.en.bin": b"d"},
+        flags={"DATA/lang.zh.bin": ["zh_CN"], "DATA/lang.en.bin": ["en_US"]},
     )
-    _add_file(
-        new_manifest,
-        name="DATA/lang.zh.bin",
-        chunk_ids=[0x22],
-        flags=["zh_CN"],
-        bundle_id=0x5002,
-    )
-    _add_file(
-        old_manifest,
-        name="DATA/lang.en.bin",
-        chunk_ids=[0x33],
-        flags=["en_US"],
-        bundle_id=0x4003,
-    )
-    _add_file(
-        new_manifest,
-        name="DATA/lang.en.bin",
-        chunk_ids=[0x33],
-        flags=["en_US"],
-        bundle_id=0x5003,
+    new_manifest = _manifest(
+        2,
+        {"DATA/common.bin": b"a", "DATA/lang.zh.bin": b"c", "DATA/lang.en.bin": b"d"},
+        flags={"DATA/lang.zh.bin": ["zh_CN"], "DATA/lang.en.bin": ["en_US"]},
     )
 
     zh_report = diff_manifests(old_manifest, new_manifest, flags="zh_CN")
@@ -133,11 +78,9 @@ def test_diff_manifests_supports_flags_and_targets():
 
 
 def test_diff_manifests_target_files_override_pattern_and_flags():
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
 
-    _add_file(old_manifest, name="DATA/FINAL/Champions/Renata.zh_CN.wad.client", chunk_ids=[0x7001], bundle_id=0x9101)
-    _add_file(new_manifest, name="DATA/FINAL/Champions/Renata.zh_CN.wad.client", chunk_ids=[0x7001], bundle_id=0x9201)
+    old_manifest = _manifest(1, {"DATA/FINAL/Champions/Renata.zh_CN.wad.client": b"a"})
+    new_manifest = _manifest(2, {"DATA/FINAL/Champions/Renata.zh_CN.wad.client": b"a"})
 
     report = diff_manifests(
         old_manifest,
@@ -156,36 +99,18 @@ def test_diff_manifests_target_files_override_pattern_and_flags():
 
 
 def test_diff_manifests_warns_for_low_overlap():
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
 
-    _add_file(old_manifest, name="A/one.bin", chunk_ids=[0x100], bundle_id=0x6001)
-    _add_file(old_manifest, name="A/two.bin", chunk_ids=[0x101], bundle_id=0x6002)
-    _add_file(new_manifest, name="B/one.bin", chunk_ids=[0x200], bundle_id=0x7001)
-    _add_file(new_manifest, name="B/two.bin", chunk_ids=[0x201], bundle_id=0x7002)
+    old_manifest = _manifest(1, {"A/one.bin": b"a", "A/two.bin": b"b"})
+    new_manifest = _manifest(2, {"B/one.bin": b"c", "B/two.bin": b"d"})
 
     report = diff_manifests(old_manifest, new_manifest)
     assert any("没有任何公共路径" in warning for warning in report.summary.warnings)
 
 
 def test_diff_manifests_supports_filter_source_old():
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
 
-    _add_file(
-        old_manifest,
-        name="DATA/lang_only.bin",
-        chunk_ids=[0x901],
-        flags=["zh_CN"],
-        bundle_id=0xA001,
-    )
-    _add_file(
-        new_manifest,
-        name="DATA/lang_only.bin",
-        chunk_ids=[0x902],
-        flags=None,
-        bundle_id=0xB001,
-    )
+    old_manifest = _manifest(1, {"DATA/lang_only.bin": b"a"}, flags={"DATA/lang_only.bin": ["zh_CN"]})
+    new_manifest = _manifest(2, {"DATA/lang_only.bin": b"b"})
 
     report_both = diff_manifests(old_manifest, new_manifest, flags="zh_CN", filter_source="both")
     assert report_both.summary.removed_count == 1
@@ -198,26 +123,15 @@ def test_diff_manifests_supports_filter_source_old():
 
 
 def test_diff_manifests_supports_filter_source_new_with_unflagged_files():
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
 
-    _add_file(
-        old_manifest,
-        name="DATA/lang.zh.bin",
-        chunk_ids=[0xA101],
-        flags=["zh_CN"],
-        bundle_id=0xA111,
+    old_manifest = _manifest(
+        1, {"DATA/lang.zh.bin": b"a", "DATA/plain.bin": b"c"}, flags={"DATA/lang.zh.bin": ["zh_CN"]}
     )
-    _add_file(
-        new_manifest,
-        name="DATA/lang.zh.bin",
-        chunk_ids=[0xA202],
-        flags=["zh_CN"],
-        bundle_id=0xA222,
+    new_manifest = _manifest(
+        2,
+        {"DATA/lang.zh.bin": b"b", "DATA/plain.bin": b"c", "DATA/new.zh.bin": b"d"},
+        flags={"DATA/lang.zh.bin": ["zh_CN"], "DATA/new.zh.bin": ["zh_CN"]},
     )
-    _add_file(old_manifest, name="DATA/plain.bin", chunk_ids=[0xA303], flags=None, bundle_id=0xA333)
-    _add_file(new_manifest, name="DATA/plain.bin", chunk_ids=[0xA303], flags=None, bundle_id=0xA444)
-    _add_file(new_manifest, name="DATA/new.zh.bin", chunk_ids=[0xA505], flags=["zh_CN"], bundle_id=0xA555)
 
     report = diff_manifests(
         old_manifest,
@@ -233,8 +147,8 @@ def test_diff_manifests_supports_filter_source_new_with_unflagged_files():
 
 
 def test_diff_manifests_validates_arguments():
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
+    old_manifest = _manifest(1, {})
+    new_manifest = _manifest(2, {})
 
     with pytest.raises(TypeError, match="manifest 参数必须"):
         diff_manifests(123, new_manifest)  # type: ignore[arg-type]
@@ -249,24 +163,11 @@ def test_diff_manifests_validates_arguments():
         diff_manifests(old_manifest, new_manifest, overlap_warning_threshold=1.5)
 
 
-def test_diff_manifests_accepts_manifest_file_path(monkeypatch, tmp_path):
+def test_diff_manifests_accepts_manifest_file_path(tmp_path):
     old_file = tmp_path / "old.manifest"
     new_file = tmp_path / "new.manifest"
-    old_file.write_bytes(b"OLD")
-    new_file.write_bytes(b"NEW")
-
-    def _fake_parse_rman(self, file_obj):  # pylint: disable=unused-argument
-        marker = file_obj.read()
-        self.bundles = []
-        self.chunks = {}
-        self.flags = {}
-        self.files = {}
-        if marker == b"OLD":
-            _add_file(self, name="DATA/sample.bin", chunk_ids=[0x01], bundle_id=0xC001)
-        elif marker == b"NEW":
-            _add_file(self, name="DATA/sample.bin", chunk_ids=[0x02], bundle_id=0xD001)
-
-    monkeypatch.setattr(PatcherManifest, "parse_rman", _fake_parse_rman)
+    old_file.write_bytes(build_manifest({"DATA/sample.bin": [b"old"]})[0])
+    new_file.write_bytes(build_manifest({"DATA/sample.bin": [b"new"]})[0])
 
     report = diff_manifests(str(old_file), new_file)
     assert report.summary.changed_count == 1
@@ -290,53 +191,55 @@ class _FakeHeader:
         self.files = sections
         self._path_map = {key.lower(): value for key, value in path_map.items()}
 
-    def _get_hash_for_path(self, path: str) -> int:
+    def get_hash(self, path: str) -> int:
         return self._path_map.get(path.lower(), 0xFFFFFFFFFFFFFFFF)
 
 
 def test_diff_wad_headers_supports_focus_paths_and_target_wads(monkeypatch):
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
 
     changed_wad = "DATA/FINAL/Aatrox.zh_CN.wad.client"
     stable_wad = "DATA/FINAL/Stable.zh_CN.wad.client"
     removed_wad = "DATA/FINAL/OldOnly.zh_CN.wad.client"
     added_wad = "DATA/FINAL/NewOnly.zh_CN.wad.client"
 
-    _add_file(old_manifest, name=changed_wad, chunk_ids=[0x1111], flags=["zh_CN"], bundle_id=0x8001)
-    _add_file(new_manifest, name=changed_wad, chunk_ids=[0x2222], flags=["zh_CN"], bundle_id=0x9001)
-    _add_file(old_manifest, name=stable_wad, chunk_ids=[0x3333], flags=["zh_CN"], bundle_id=0x8002)
-    _add_file(new_manifest, name=stable_wad, chunk_ids=[0x3333], flags=["zh_CN"], bundle_id=0x9002)
-    _add_file(old_manifest, name=removed_wad, chunk_ids=[0x4444], flags=["zh_CN"], bundle_id=0x8003)
-    _add_file(new_manifest, name=added_wad, chunk_ids=[0x5555], flags=["zh_CN"], bundle_id=0x9003)
+    old_manifest = _manifest(
+        1,
+        {changed_wad: b"a", stable_wad: b"c", removed_wad: b"d"},
+        flags={changed_wad: ["zh_CN"], stable_wad: ["zh_CN"], removed_wad: ["zh_CN"]},
+    )
+    new_manifest = _manifest(
+        2,
+        {changed_wad: b"b", stable_wad: b"c", added_wad: b"e"},
+        flags={changed_wad: ["zh_CN"], stable_wad: ["zh_CN"], added_wad: ["zh_CN"]},
+    )
 
     headers = {
-        ("old.manifest", changed_wad): _FakeHeader(
+        (1, changed_wad): _FakeHeader(
             sections=[
                 _FakeSection(path_hash=0x1, offset=0, compressed_size=10, size=20, type=3),
                 _FakeSection(path_hash=0x2, offset=10, compressed_size=8, size=16, type=3),
             ],
             path_map={"focus.bin": 0x1, "missing.bin": 0x999},
         ),
-        ("new.manifest", changed_wad): _FakeHeader(
+        (2, changed_wad): _FakeHeader(
             sections=[
                 _FakeSection(path_hash=0x1, offset=0, compressed_size=11, size=20, type=3),
                 _FakeSection(path_hash=0x3, offset=11, compressed_size=9, size=18, type=3),
             ],
             path_map={"focus.bin": 0x1, "missing.bin": 0x999},
         ),
-        ("old.manifest", stable_wad): _FakeHeader(
+        (1, stable_wad): _FakeHeader(
             sections=[_FakeSection(path_hash=0xA, offset=0, compressed_size=4, size=4, type=0)],
             path_map={},
         ),
-        ("new.manifest", stable_wad): _FakeHeader(
+        (2, stable_wad): _FakeHeader(
             sections=[_FakeSection(path_hash=0xA, offset=0, compressed_size=4, size=4, type=0)],
             path_map={},
         ),
     }
 
-    def _fake_get_wad_header(self: WADExtractor, wad_file: PatcherFile):
-        return headers[(self.manifest.file, wad_file.name)]
+    def _fake_get_wad_header(self: WADExtractor, wad_file: File):
+        return headers[(self.manifest.manifest_id, wad_file.name)]
 
     monkeypatch.setattr(WADExtractor, "get_wad_header", _fake_get_wad_header)
 
@@ -362,15 +265,15 @@ def test_diff_wad_headers_supports_focus_paths_and_target_wads(monkeypatch):
 
 
 def test_diff_wad_headers_requires_target_wad_files():
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
+    old_manifest = _manifest(1, {})
+    new_manifest = _manifest(2, {})
     with pytest.raises(ValueError, match="target_wad_files"):
         diff_wad_headers(old_manifest, new_manifest)
 
 
 def test_diff_wad_headers_rejects_non_wad_targets():
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
+    old_manifest = _manifest(1, {})
+    new_manifest = _manifest(2, {})
     with pytest.raises(ValueError, match="\\.wad\\.client"):
         diff_wad_headers(
             old_manifest,
@@ -380,7 +283,7 @@ def test_diff_wad_headers_rejects_non_wad_targets():
 
 
 def test_diff_wad_headers_validates_manifest_inputs():
-    old_manifest = _make_manifest_stub("old")
+    old_manifest = _manifest(1, {})
     wad_path = "DATA/FINAL/Test.zh_CN.wad.client"
 
     with pytest.raises(ValueError, match="需同时提供"):
@@ -391,44 +294,44 @@ def test_diff_wad_headers_validates_manifest_inputs():
 
 
 def test_diff_wad_headers_excludes_unchanged_by_default(monkeypatch):
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
 
     changed_wad = "DATA/FINAL/Akshan.zh_CN.wad.client"
     stable_wad = "DATA/FINAL/Renata.zh_CN.wad.client"
 
-    _add_file(old_manifest, name=changed_wad, chunk_ids=[0xC101], flags=["zh_CN"], bundle_id=0xD001)
-    _add_file(new_manifest, name=changed_wad, chunk_ids=[0xC202], flags=["zh_CN"], bundle_id=0xE001)
-    _add_file(old_manifest, name=stable_wad, chunk_ids=[0xC303], flags=["zh_CN"], bundle_id=0xD002)
-    _add_file(new_manifest, name=stable_wad, chunk_ids=[0xC303], flags=["zh_CN"], bundle_id=0xE002)
+    old_manifest = _manifest(
+        1, {changed_wad: b"a", stable_wad: b"c"}, flags={changed_wad: ["zh_CN"], stable_wad: ["zh_CN"]}
+    )
+    new_manifest = _manifest(
+        2, {changed_wad: b"b", stable_wad: b"c"}, flags={changed_wad: ["zh_CN"], stable_wad: ["zh_CN"]}
+    )
 
     headers = {
-        ("old.manifest", changed_wad): _FakeHeader(
+        (1, changed_wad): _FakeHeader(
             sections=[
                 _FakeSection(path_hash=0x11, offset=0, compressed_size=10, size=20, type=3),
                 _FakeSection(path_hash=0x12, offset=20, compressed_size=6, size=6, type=0),
             ],
             path_map={},
         ),
-        ("new.manifest", changed_wad): _FakeHeader(
+        (2, changed_wad): _FakeHeader(
             sections=[
                 _FakeSection(path_hash=0x11, offset=0, compressed_size=12, size=20, type=3),
                 _FakeSection(path_hash=0x12, offset=20, compressed_size=6, size=6, type=0),
             ],
             path_map={},
         ),
-        ("old.manifest", stable_wad): _FakeHeader(
+        (1, stable_wad): _FakeHeader(
             sections=[_FakeSection(path_hash=0x21, offset=0, compressed_size=6, size=6, type=0)],
             path_map={},
         ),
-        ("new.manifest", stable_wad): _FakeHeader(
+        (2, stable_wad): _FakeHeader(
             sections=[_FakeSection(path_hash=0x21, offset=0, compressed_size=6, size=6, type=0)],
             path_map={},
         ),
     }
 
-    def _fake_get_wad_header(self: WADExtractor, wad_file: PatcherFile):
-        return headers[(self.manifest.file, wad_file.name)]
+    def _fake_get_wad_header(self: WADExtractor, wad_file: File):
+        return headers[(self.manifest.manifest_id, wad_file.name)]
 
     monkeypatch.setattr(WADExtractor, "get_wad_header", _fake_get_wad_header)
 
@@ -446,14 +349,12 @@ def test_diff_wad_headers_excludes_unchanged_by_default(monkeypatch):
 
 
 def test_diff_wad_headers_marks_error_when_header_read_fails(monkeypatch):
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
     wad_path = "DATA/FINAL/ErrorCase.zh_CN.wad.client"
 
-    _add_file(old_manifest, name=wad_path, chunk_ids=[0xED01], flags=["zh_CN"], bundle_id=0xED11)
-    _add_file(new_manifest, name=wad_path, chunk_ids=[0xED02], flags=["zh_CN"], bundle_id=0xED22)
+    old_manifest = _manifest(1, {wad_path: b"a"}, flags={wad_path: ["zh_CN"]})
+    new_manifest = _manifest(2, {wad_path: b"b"}, flags={wad_path: ["zh_CN"]})
 
-    def _raise_get_wad_header(self: WADExtractor, wad_file: PatcherFile):  # noqa: ARG001
+    def _raise_get_wad_header(self: WADExtractor, wad_file: File):  # noqa: ARG001
         raise RuntimeError("mock get_wad_header failed")
 
     monkeypatch.setattr(WADExtractor, "get_wad_header", _raise_get_wad_header)
@@ -466,30 +367,30 @@ def test_diff_wad_headers_marks_error_when_header_read_fails(monkeypatch):
     )
     assert report.summary.error_count == 1
     assert report.files[0].status == "error"
-    assert "mock get_wad_header failed" in (report.files[0].warning or "")
+    (failure,) = report.files[0].failures
+    assert (failure.code, failure.stage, failure.context["cause"]) == ("invalid_wad", "wad_header", "RuntimeError")
+    assert "mock get_wad_header failed" not in report.to_pretty_json()
 
 
 def test_diff_wad_headers_can_reuse_manifest_report_context(monkeypatch):
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
     wad_path = "DATA/FINAL/Akshan.zh_CN.wad.client"
 
-    _add_file(old_manifest, name=wad_path, chunk_ids=[0xDE01], flags=["zh_CN"], bundle_id=0xE101)
-    _add_file(new_manifest, name=wad_path, chunk_ids=[0xDE02], flags=["zh_CN"], bundle_id=0xE201)
+    old_manifest = _manifest(1, {wad_path: b"a"}, flags={wad_path: ["zh_CN"]})
+    new_manifest = _manifest(2, {wad_path: b"b"}, flags={wad_path: ["zh_CN"]})
 
     headers = {
-        ("old.manifest", wad_path): _FakeHeader(
+        (1, wad_path): _FakeHeader(
             sections=[_FakeSection(path_hash=0x31, offset=0, compressed_size=4, size=8, type=3)],
             path_map={},
         ),
-        ("new.manifest", wad_path): _FakeHeader(
+        (2, wad_path): _FakeHeader(
             sections=[_FakeSection(path_hash=0x31, offset=0, compressed_size=5, size=8, type=3)],
             path_map={},
         ),
     }
 
-    def _fake_get_wad_header(self: WADExtractor, wad_file: PatcherFile):
-        return headers[(self.manifest.file, wad_file.name)]
+    def _fake_get_wad_header(self: WADExtractor, wad_file: File):
+        return headers[(self.manifest.manifest_id, wad_file.name)]
 
     monkeypatch.setattr(WADExtractor, "get_wad_header", _fake_get_wad_header)
 
@@ -519,26 +420,24 @@ def test_diff_wad_headers_can_reuse_manifest_report_context(monkeypatch):
 
 
 def test_diff_wad_headers_reports_added_and_removed_sections(monkeypatch):
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
     wad_path = "DATA/FINAL/SectionDelta.zh_CN.wad.client"
 
-    _add_file(old_manifest, name=wad_path, chunk_ids=[0xAA01], flags=["zh_CN"], bundle_id=0xAB01)
-    _add_file(new_manifest, name=wad_path, chunk_ids=[0xAA02], flags=["zh_CN"], bundle_id=0xAB02)
+    old_manifest = _manifest(1, {wad_path: b"a"}, flags={wad_path: ["zh_CN"]})
+    new_manifest = _manifest(2, {wad_path: b"b"}, flags={wad_path: ["zh_CN"]})
 
     headers = {
-        ("old.manifest", wad_path): _FakeHeader(
+        (1, wad_path): _FakeHeader(
             sections=[_FakeSection(path_hash=0x100, offset=0, compressed_size=8, size=16, type=3)],
             path_map={},
         ),
-        ("new.manifest", wad_path): _FakeHeader(
+        (2, wad_path): _FakeHeader(
             sections=[_FakeSection(path_hash=0x200, offset=0, compressed_size=8, size=16, type=3)],
             path_map={},
         ),
     }
 
-    def _fake_get_wad_header(self: WADExtractor, wad_file: PatcherFile):
-        return headers[(self.manifest.file, wad_file.name)]
+    def _fake_get_wad_header(self: WADExtractor, wad_file: File):
+        return headers[(self.manifest.manifest_id, wad_file.name)]
 
     monkeypatch.setattr(WADExtractor, "get_wad_header", _fake_get_wad_header)
 
@@ -553,12 +452,10 @@ def test_diff_wad_headers_reports_added_and_removed_sections(monkeypatch):
 
 
 def test_diff_wad_headers_supports_fallback_path_hash_function(monkeypatch):
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
     wad_path = "DATA/FINAL/FallbackHash.zh_CN.wad.client"
 
-    _add_file(old_manifest, name=wad_path, chunk_ids=[0xB001], flags=["zh_CN"], bundle_id=0xB101)
-    _add_file(new_manifest, name=wad_path, chunk_ids=[0xB001], flags=["zh_CN"], bundle_id=0xB202)
+    old_manifest = _manifest(1, {wad_path: b"a"}, flags={wad_path: ["zh_CN"]})
+    new_manifest = _manifest(2, {wad_path: b"a"}, flags={wad_path: ["zh_CN"]})
 
     class _FallbackHashHeader:
         def __init__(self, sections: list[_FakeSection]):
@@ -569,16 +466,16 @@ def test_diff_wad_headers_supports_fallback_path_hash_function(monkeypatch):
             return 0xABC if path.lower() == "focus.bin" else 0xFFFFFFFFFFFFFFFF
 
     headers = {
-        ("old.manifest", wad_path): _FallbackHashHeader(
+        (1, wad_path): _FallbackHashHeader(
             sections=[_FakeSection(path_hash=0xABC, offset=0, compressed_size=4, size=4, type=0)]
         ),
-        ("new.manifest", wad_path): _FallbackHashHeader(
+        (2, wad_path): _FallbackHashHeader(
             sections=[_FakeSection(path_hash=0xABC, offset=0, compressed_size=4, size=4, type=0)]
         ),
     }
 
-    def _fake_get_wad_header(self: WADExtractor, wad_file: PatcherFile):
-        return headers[(self.manifest.file, wad_file.name)]
+    def _fake_get_wad_header(self: WADExtractor, wad_file: File):
+        return headers[(self.manifest.manifest_id, wad_file.name)]
 
     monkeypatch.setattr(WADExtractor, "get_wad_header", _fake_get_wad_header)
 
@@ -593,28 +490,26 @@ def test_diff_wad_headers_supports_fallback_path_hash_function(monkeypatch):
 
 
 def test_diff_wad_headers_raises_when_header_lacks_hash_function(monkeypatch):
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
     wad_path = "DATA/FINAL/NoHash.zh_CN.wad.client"
 
-    _add_file(old_manifest, name=wad_path, chunk_ids=[0xC001], flags=["zh_CN"], bundle_id=0xC101)
-    _add_file(new_manifest, name=wad_path, chunk_ids=[0xC002], flags=["zh_CN"], bundle_id=0xC202)
+    old_manifest = _manifest(1, {wad_path: b"a"}, flags={wad_path: ["zh_CN"]})
+    new_manifest = _manifest(2, {wad_path: b"b"}, flags={wad_path: ["zh_CN"]})
 
     class _NoHashHeader:
         def __init__(self, sections: list[_FakeSection]):
             self.files = sections
 
     headers = {
-        ("old.manifest", wad_path): _NoHashHeader(
+        (1, wad_path): _NoHashHeader(
             sections=[_FakeSection(path_hash=0x1, offset=0, compressed_size=3, size=3, type=0)]
         ),
-        ("new.manifest", wad_path): _NoHashHeader(
+        (2, wad_path): _NoHashHeader(
             sections=[_FakeSection(path_hash=0x2, offset=0, compressed_size=3, size=3, type=0)]
         ),
     }
 
-    def _fake_get_wad_header(self: WADExtractor, wad_file: PatcherFile):
-        return headers[(self.manifest.file, wad_file.name)]
+    def _fake_get_wad_header(self: WADExtractor, wad_file: File):
+        return headers[(self.manifest.manifest_id, wad_file.name)]
 
     monkeypatch.setattr(WADExtractor, "get_wad_header", _fake_get_wad_header)
 
@@ -629,26 +524,24 @@ def test_diff_wad_headers_raises_when_header_lacks_hash_function(monkeypatch):
 
 
 def test_wad_header_diff_report_json_helpers(monkeypatch, tmp_path):
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
     wad_path = "DATA/FINAL/Akshan.zh_CN.wad.client"
 
-    _add_file(old_manifest, name=wad_path, chunk_ids=[0xB101], flags=["zh_CN"], bundle_id=0xB001)
-    _add_file(new_manifest, name=wad_path, chunk_ids=[0xB202], flags=["zh_CN"], bundle_id=0xC001)
+    old_manifest = _manifest(1, {wad_path: b"a"}, flags={wad_path: ["zh_CN"]})
+    new_manifest = _manifest(2, {wad_path: b"b"}, flags={wad_path: ["zh_CN"]})
 
     headers = {
-        ("old.manifest", wad_path): _FakeHeader(
+        (1, wad_path): _FakeHeader(
             sections=[_FakeSection(path_hash=0x1, offset=0, compressed_size=5, size=10, type=3)],
             path_map={"focus.bin": 0x1},
         ),
-        ("new.manifest", wad_path): _FakeHeader(
+        (2, wad_path): _FakeHeader(
             sections=[_FakeSection(path_hash=0x1, offset=0, compressed_size=7, size=10, type=3)],
             path_map={"focus.bin": 0x1},
         ),
     }
 
-    def _fake_get_wad_header(self: WADExtractor, wad_file: PatcherFile):
-        return headers[(self.manifest.file, wad_file.name)]
+    def _fake_get_wad_header(self: WADExtractor, wad_file: File):
+        return headers[(self.manifest.manifest_id, wad_file.name)]
 
     monkeypatch.setattr(WADExtractor, "get_wad_header", _fake_get_wad_header)
 
@@ -695,17 +588,14 @@ def test_wad_header_diff_report_json_helpers(monkeypatch, tmp_path):
     assert saved_payload["summary"]["changed_count"] == 1
 
 
-
 def test_diff_manifests_handles_hash_type_mismatch_modes():
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
 
-    old_file = _add_file(old_manifest, name="DATA/mismatch.bin", chunk_ids=[0x1001], size=10, bundle_id=0xE001)
-    new_file = _add_file(new_manifest, name="DATA/mismatch.bin", chunk_ids=[0x2002], size=10, bundle_id=0xF001)
-    old_file.chunk_hash_types = {0x1001: 3}
-    new_file.chunk_hash_types = {0x2002: 0}
+    old_manifest = _manifest(1, {"DATA/mismatch.bin": b"1234567890"}, algorithm=3)
+    new_manifest = _manifest(2, {"DATA/mismatch.bin": b"1234567890"}, algorithm=4)
 
-    loose_report = diff_manifests(old_manifest, new_manifest, hash_type_mismatch_mode="loose", include_unchanged=True)
+    loose_report = diff_manifests(
+        old_manifest, new_manifest, hash_type_mismatch_mode="loose", include_unchanged=True
+    )
     assert loose_report.summary.changed_count == 0
     assert loose_report.summary.unchanged_count == 1
     assert any("hash_type_mismatch_mode='strict'" in warning for warning in loose_report.summary.warnings)
@@ -716,11 +606,9 @@ def test_diff_manifests_handles_hash_type_mismatch_modes():
 
 
 def test_manifest_diff_report_json_helpers(tmp_path):
-    old_manifest = _make_manifest_stub("old")
-    new_manifest = _make_manifest_stub("new")
 
-    _add_file(old_manifest, name="DATA/sample.bin", chunk_ids=[0x11], bundle_id=0xAA01)
-    _add_file(new_manifest, name="DATA/sample.bin", chunk_ids=[0x11], bundle_id=0xBB01)
+    old_manifest = _manifest(1, {"DATA/sample.bin": b"a"})
+    new_manifest = _manifest(2, {"DATA/sample.bin": b"a"})
 
     report = diff_manifests(old_manifest, new_manifest, include_unchanged=True)
     payload = report.to_dict()
