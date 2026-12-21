@@ -5,6 +5,15 @@ __pycache__/
 
 # C extensions
 *.so
+*.pyd
+
+# 项目脚本输出与旧版报告
+.temp/
+out/
+
+# Cargo 与 Web 依赖
+target/
+web/node_modules/
 
 # Distribution / packaging
 .Python
@@ -73,7 +82,6 @@ docs/_build/
 
 # PyBuilder
 .pybuilder/
-target/
 
 # Jupyter Notebook
 .ipynb_checkpoints
@@ -162,5 +170,3 @@ cython_debug/
 .ai_memory/
 .serena/
 .CODING_STYLE.md
-out/
-out

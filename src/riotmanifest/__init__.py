@@ -1,114 +1,46 @@
-"""riotmanifest 包导出入口."""
+"""RiotManifest 的解析、文件与下载入口。文件比较与批量下载按需加载."""
 
-from loguru import logger
+from __future__ import annotations
 
-from riotmanifest.core.binary_parser import BinaryParser
-from riotmanifest.core.errors import BundleJobFailure, DecompressError, DownloadBatchError, DownloadError
-from riotmanifest.diff import (
-    ManifestBinPathProvider,
-    ManifestDiffEntry,
-    ManifestDiffReport,
-    ManifestDiffSummary,
-    ManifestMovedEntry,
-    WADFileDiffEntry,
-    WADHeaderDiffReport,
-    WADHeaderDiffSummary,
-    WADPathProvider,
-    WADSectionDiffEntry,
-    WADSectionSignature,
-    diff_manifests,
-    diff_wad_headers,
-    resolve_wad_diff_paths,
-)
-from riotmanifest.downloader import ChunkDownloadResult, DownloadProgress
-from riotmanifest.extractor import WADExtractor
-from riotmanifest.game import (
-    ConsistentGameManifestNotFoundError,
-    LcuVersionUnavailableError,
-    LeagueManifestError,
-    LeagueManifestInspector,
-    LeagueManifestResolver,
-    LiveConfigNotFoundError,
-    LiveManifestPair,
-    ManifestInspectionError,
-    ManifestRef,
-    PatchlineConfigNotFoundError,
-    RegionConfigNotFoundError,
-    ResolvedManifestPair,
-    ResolvedVersion,
-    RiotGameData,
-    RiotGameDataError,
-    VersionDisplayMode,
-    VersionInfo,
-    VersionMatchMode,
-)
-from riotmanifest.manifest import PatcherBundle, PatcherChunk, PatcherFile, PatcherManifest
-from riotmanifest.update import (
-    FileAction,
-    InstalledState,
-    ManifestArchive,
-    ManifestUpdater,
-    SyncMode,
-    SyncTarget,
-    UpdateResult,
-    sync_many,
-)
-from riotmanifest.utils.http_client import HttpClientError
+import logging
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
-logger.disable("riotmanifest")
+from riotmanifest.errors import ManifestError
+from riotmanifest.manifest import Bundle, Chunk, File, Manifest, Part, Plan
+from riotmanifest.reader import FileSource, ReaderStats
+
+if TYPE_CHECKING:
+    from riotmanifest.diff import diff_manifests
+    from riotmanifest.downloader import BundleJobFailure, DownloadBatchError, DownloadProgress
+
+logging.getLogger(__name__).addHandler(logging.NullHandler())
 
 __all__ = [
-    "DownloadError",
-    "DownloadBatchError",
+    "Bundle",
     "BundleJobFailure",
-    "DecompressError",
-    "ChunkDownloadResult",
-    "BinaryParser",
-    "PatcherChunk",
-    "PatcherBundle",
-    "PatcherFile",
-    "PatcherManifest",
+    "Chunk",
+    "DownloadBatchError",
     "DownloadProgress",
-    "WADExtractor",
-    "LeagueManifestError",
-    "LeagueManifestInspector",
-    "LeagueManifestResolver",
-    "RiotGameData",
-    "RiotGameDataError",
-    "RegionConfigNotFoundError",
-    "LiveConfigNotFoundError",
-    "PatchlineConfigNotFoundError",
-    "LcuVersionUnavailableError",
-    "ConsistentGameManifestNotFoundError",
-    "VersionMatchMode",
-    "VersionDisplayMode",
-    "VersionInfo",
-    "ManifestRef",
-    "ResolvedVersion",
-    "ResolvedManifestPair",
-    "LiveManifestPair",
-    "ManifestInspectionError",
-    "HttpClientError",
-    "ManifestDiffSummary",
-    "ManifestDiffEntry",
-    "ManifestMovedEntry",
-    "ManifestDiffReport",
-    "WADPathProvider",
-    "ManifestBinPathProvider",
-    "WADSectionSignature",
-    "WADSectionDiffEntry",
-    "WADFileDiffEntry",
-    "WADHeaderDiffSummary",
-    "WADHeaderDiffReport",
+    "File",
+    "FileSource",
+    "Manifest",
+    "ManifestError",
+    "Part",
+    "Plan",
+    "ReaderStats",
     "diff_manifests",
-    "diff_wad_headers",
-    "resolve_wad_diff_paths",
-    "ManifestUpdater",
-    "SyncMode",
-    "SyncTarget",
-    "sync_many",
-    "UpdateResult",
-    "FileAction",
-    "ManifestArchive",
-    "InstalledState",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """仅在使用批量下载或差异报告时加载这些模块，普通查询无需异步 HTTP 依赖."""
+    if name == "diff_manifests":
+        module = "diff"
+    elif name in {"BundleJobFailure", "DownloadBatchError", "DownloadProgress"}:
+        module = "downloader"
+    else:
+        raise AttributeError(name)
+    item = getattr(import_module(f"riotmanifest.{module}"), name)
+    globals()[name] = item
+    return item

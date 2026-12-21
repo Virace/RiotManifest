@@ -19,23 +19,64 @@ updates:
         applies-to: version-updates
         patterns:
           - "aiohttp"
-          - "blake3"
-          - "league-tools"
-          - "loguru"
-          - "pyzstd"
           - "urllib3"
+        update-types:
+          - "minor"
+          - "patch"
+      optional-dependencies:
+        applies-to: version-updates
+        patterns:
+          - "dnspython"
         update-types:
           - "minor"
           - "patch"
       development-dependencies:
         applies-to: version-updates
         patterns:
+          - "backports-zstd"
+          - "blake3"
+          - "flatbuffers"
+          - "maturin"
           - "pytest"
           - "pytest-cov"
           - "ruff"
         update-types:
           - "minor"
           - "patch"
+
+  - package-ecosystem: "cargo"
+    directory: "/"
+    target-branch: "main"
+    schedule:
+      interval: "weekly"
+      day: "wednesday"
+      time: "10:05"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    groups:
+      rust-dependencies:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "npm"
+    directory: "/web"
+    target-branch: "main"
+    schedule:
+      interval: "weekly"
+      day: "wednesday"
+      time: "10:10"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    groups:
+      web-dependencies:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: "github-actions"
     directory: "/"

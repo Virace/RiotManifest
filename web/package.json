@@ -1,0 +1,33 @@
+{
+  "name": "riotmanifest",
+  "version": "3.0.0-dev.0",
+  "private": true,
+  "description": "Read verified Riot Manifest file ranges in the browser",
+  "type": "module",
+  "license": "GPL-3.0-only",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "import": "./dist/worker.js"
+    },
+    "./rman.wasm": "./dist/rman.wasm"
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc && node scripts/build.mjs",
+    "build:debug": "tsc --outDir build/debug && node scripts/build.mjs --debug",
+    "test": "node --test test/*.test.mjs",
+    "smoke": "node scripts/smoke.mjs",
+    "size": "node scripts/size.mjs"
+  },
+  "devDependencies": {
+    "@noble/hashes": "2.5.1",
+    "esbuild": "0.28.2",
+    "fzstd": "0.1.1",
+    "typescript": "7.1.2"
+  }
+}

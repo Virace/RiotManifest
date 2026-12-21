@@ -6,37 +6,25 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import perf_counter
 
-from riotmanifest.diff import (
-    ManifestBinPathProvider,
-    ManifestDiffEntry,
-    ManifestDiffReport,
-    WADHeaderDiffReport,
-    diff_manifests,
-    diff_wad_headers,
-    resolve_wad_diff_paths,
-)
+from wad.path_providers import ManifestBinPathProvider
+from wad.report import WADHeaderDiffReport, diff_wad_headers
+from wad.resolve import resolve_wad_diff_paths
 
-DEFAULT_OLD_MANIFEST_URL = (
-    "https://lol.secure.dyn.riotcdn.net/channels/public/releases/9FE07DA11C89FD5E.manifest"
-)
-DEFAULT_NEW_MANIFEST_URL = (
-    "https://lol.secure.dyn.riotcdn.net/channels/public/releases/BA80B75282F55531.manifest"
-)
+from riotmanifest import Manifest, diff_manifests
+from riotmanifest.diff import ManifestDiffEntry, ManifestDiffReport
+from riotmanifest.game.metadata import expected_manifest_id
+
+DEFAULT_OLD_MANIFEST_URL = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/65F094ADF9A65AD2.manifest"
+DEFAULT_NEW_MANIFEST_URL = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/BA80B75282F55531.manifest"
 DEFAULT_PATTERN = r"\.wad\.client$"
 DEFAULT_FLAGS = "zh_CN"
-DEFAULT_OUTPUT_REPORT_PATH = (
-    Path("out") / "manifest_diff_16_3_to_16_4_with_wad_sections.json"
-)
-DEFAULT_OUTPUT_WAD_REPORT_PATH = (
-    Path("out") / "wad_diff_16_3_to_16_4_with_bin_report.json"
-)
-DEFAULT_OUTPUT_TIMING_PATH = (
-    Path("out") / "wad_diff_16_3_to_16_4_with_bin_report_timing.json"
-)
+DEFAULT_OUTPUT_REPORT_PATH = Path(".temp/wad-diff/manifest.json")
+DEFAULT_OUTPUT_WAD_REPORT_PATH = Path(".temp/wad-diff/wad.json")
+DEFAULT_OUTPUT_TIMING_PATH = Path(".temp/wad-diff/timing.json")
 DEFAULT_BIN_DATA_SOURCE_MODE = "extractor"
 TARGET_SECTION_STATUSES = {"added", "removed", "changed"}
 
@@ -78,8 +66,8 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--target-wad",
         action="append",
-        default=[],
-        help="显式指定目标 WAD，可重复传参；不传则自动使用 manifest diff 的增删改结果。",
+        default=None,
+        help="显式指定目标 WAD，可重复传参；不传则自动使用 manifest diff 的增删改和未核实结果。",
     )
     parser.add_argument(
         "--include-unchanged",
@@ -124,7 +112,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         "--hash-type-mismatch-mode",
         choices=("loose", "strict"),
         default="loose",
-        help="chunk_hash_types 不一致时处理策略。",
+        help="文件分片校验算法不一致时的比较策略。",
     )
     parser.add_argument(
         "--output-report",
@@ -158,8 +146,6 @@ def _parse_flags(raw_flags: str) -> str | tuple[str, ...] | None:
     if not cleaned:
         return None
     parts = tuple(item.strip() for item in cleaned.split(",") if item.strip())
-    if not parts:
-        return None
     if len(parts) == 1:
         return parts[0]
     return parts
@@ -168,7 +154,7 @@ def _parse_flags(raw_flags: str) -> str | tuple[str, ...] | None:
 def _normalize_target_paths(paths: Iterable[str]) -> tuple[str, ...]:
     """对路径做去重与大小写无关归一化."""
     deduplicated: dict[str, str] = {}
-    for path in paths:
+    for path in (paths,) if isinstance(paths, str) else paths:
         cleaned = path.strip().replace("\\", "/")
         if not cleaned:
             continue
@@ -178,17 +164,17 @@ def _normalize_target_paths(paths: Iterable[str]) -> tuple[str, ...]:
 
 def _collect_target_wads(
     manifest_report: ManifestDiffReport,
-    explicit_targets: Iterable[str],
+    explicit_targets: Iterable[str] | None,
 ) -> tuple[str, ...]:
     """收集本次 WAD 头对比目标路径."""
-    normalized_explicit_targets = _normalize_target_paths(explicit_targets)
-    if normalized_explicit_targets:
-        return normalized_explicit_targets
+    if explicit_targets is not None:
+        return _normalize_target_paths(explicit_targets)
 
     auto_targets = _normalize_target_paths(
         _iter_paths(
             entries=(
                 *manifest_report.changed,
+                *manifest_report.unverified,
                 *manifest_report.added,
                 *manifest_report.removed,
             ),
@@ -214,7 +200,7 @@ def _execute_full_diff(
     new_manifest: str,
     flags: str | tuple[str, ...] | None,
     pattern: str,
-    explicit_targets: Iterable[str],
+    explicit_targets: Iterable[str] | None,
     include_unchanged: bool,
     max_skin_id: int,
     bin_data_source_mode: str,
@@ -226,41 +212,55 @@ def _execute_full_diff(
 ) -> DiffRunResult:
     """执行完整 diff 与 BIN 回填流程."""
     total_start = perf_counter()
+    if explicit_targets is not None:
+        explicit_targets = _normalize_target_paths(explicit_targets)
+        if not explicit_targets:
+            raise ValueError("显式目标 WAD 不能为空")
 
     stage_start = perf_counter()
-    manifest_report = diff_manifests(
-        old_manifest,
-        new_manifest,
-        flags=flags,
-        pattern=pattern,
-        include_unchanged=False,
-        detect_moves=False,
-        hash_type_mismatch_mode=hash_type_mismatch_mode,
-    )
-    manifest_elapsed = perf_counter() - stage_start
-
-    target_wad_files = _collect_target_wads(manifest_report, explicit_targets)
-
-    stage_start = perf_counter()
-    wad_report = diff_wad_headers(
-        manifest_report=manifest_report,
-        target_wad_files=target_wad_files,
-        include_unchanged=include_unchanged,
-        hash_type_mismatch_mode=hash_type_mismatch_mode,
-    )
-    wad_elapsed = perf_counter() - stage_start
-
-    stage_start = perf_counter()
-    with ManifestBinPathProvider(max_skin_id=max_skin_id) as provider:
-        resolved_report = resolve_wad_diff_paths(
-            wad_report,
-            path_provider=provider,
-            bin_data_source_mode=bin_data_source_mode,
-            root_wad_download_dir=root_wad_download_dir,
-            cleanup_downloaded_root_wads=not keep_downloaded_root_wads,
-            download_map_root_wads=download_map_root_wads,
-            root_wad_download_concurrency_limit=root_wad_download_concurrency_limit,
+    with (
+        Manifest(old_manifest, expected_id=expected_manifest_id(old_manifest)) as old,
+        Manifest(new_manifest, expected_id=expected_manifest_id(new_manifest)) as new,
+    ):
+        manifest_report = diff_manifests(
+            old,
+            new,
+            flags=flags,
+            pattern=pattern,
+            target_files=explicit_targets,
+            include_unchanged=include_unchanged,
+            detect_moves=False,
+            hash_type_mismatch_mode=hash_type_mismatch_mode,
         )
+        manifest_elapsed = perf_counter() - stage_start
+
+        target_wad_files = _collect_target_wads(manifest_report, explicit_targets)
+
+        stage_start = perf_counter()
+        wad_report = diff_wad_headers(
+            old,
+            new,
+            target_wad_files=target_wad_files,
+            include_unchanged=include_unchanged,
+            hash_type_mismatch_mode=hash_type_mismatch_mode,
+        )
+        # 文件报告保留本轮筛选范围，目录报告只检查选中的包。
+        wad_report = replace(wad_report, manifest_report=manifest_report)
+        wad_elapsed = perf_counter() - stage_start
+
+        stage_start = perf_counter()
+        with ManifestBinPathProvider(max_skin_id=max_skin_id) as provider:
+            resolved_report = resolve_wad_diff_paths(
+                wad_report,
+                old_manifest=old,
+                new_manifest=new,
+                path_provider=provider,
+                bin_data_source_mode=bin_data_source_mode,
+                root_wad_download_dir=root_wad_download_dir,
+                cleanup_downloaded_root_wads=not keep_downloaded_root_wads,
+                download_map_root_wads=download_map_root_wads,
+                root_wad_download_concurrency_limit=root_wad_download_concurrency_limit,
+            )
     resolve_elapsed = perf_counter() - stage_start
 
     total_elapsed = perf_counter() - total_start
@@ -295,9 +295,7 @@ def _build_section_stats(report: WADHeaderDiffReport) -> dict[str, int | float |
             resolved_with_path += 1
 
     target_statuses_total = resolved_with_path + unresolved
-    resolve_ratio = (
-        0.0 if target_statuses_total == 0 else round(resolved_with_path / target_statuses_total, 6)
-    )
+    resolve_ratio = 0.0 if target_statuses_total == 0 else round(resolved_with_path / target_statuses_total, 6)
     return {
         "all_status_stats": status_stats,
         "target_statuses_total": target_statuses_total,
@@ -305,6 +303,12 @@ def _build_section_stats(report: WADHeaderDiffReport) -> dict[str, int | float |
         "unresolved": unresolved,
         "resolve_ratio": resolve_ratio,
     }
+
+
+def _report_path(path: str | Path) -> str:
+    """保留相对输出位置，避免把完整本机路径写入诊断报告."""
+    output = Path(path)
+    return output.name if output.is_absolute() else str(output)
 
 
 def _write_json(path: Path, payload: dict[str, object]) -> str:
@@ -335,9 +339,9 @@ def main() -> None:
         hash_type_mismatch_mode=args.hash_type_mismatch_mode,
     )
 
-    manifest_with_sections_output = result.resolved_report.manifest_report.dump_pretty_json(
+    manifest_with_sections_output = _write_json(
         args.output_report,
-        collapse_equal_pairs=args.collapse_manifest_equal_pairs,
+        result.resolved_report.manifest_dict(collapse_equal_pairs=args.collapse_manifest_equal_pairs),
     )
     resolved_report_output = result.resolved_report.dump_pretty_json(
         args.output_wad_report,
@@ -345,23 +349,25 @@ def main() -> None:
     )
     timing_payload = {
         "target_wad_count": len(result.target_wad_files),
+        "header_errors": result.resolved_report.summary.error_count,
+        "failure_count": sum(len(item.failures) for item in result.resolved_report.files),
         "target_wad_files": result.target_wad_files,
         "timing_seconds": result.timing_seconds,
         "sections": _build_section_stats(result.resolved_report),
         "bin_data_source_mode": args.bin_data_source_mode,
-        "root_wad_download_dir": str(args.root_wad_download_dir) if args.root_wad_download_dir else None,
+        "root_wad_download_dir": _report_path(args.root_wad_download_dir) if args.root_wad_download_dir else None,
         "keep_downloaded_root_wads": args.keep_downloaded_root_wads,
         "download_map_root_wads": args.download_map_root_wads,
         "root_wad_download_concurrency_limit": args.root_wad_download_concurrency_limit,
-        "manifest_with_sections_report_path": manifest_with_sections_output,
-        "resolved_report_path": resolved_report_output,
+        "manifest_with_sections_report_path": _report_path(manifest_with_sections_output),
+        "resolved_report_path": _report_path(resolved_report_output),
     }
     timing_output = _write_json(args.output_timing, timing_payload)
 
     print(json.dumps(timing_payload, ensure_ascii=False, indent=2))
-    print(f"manifest report saved: {manifest_with_sections_output}")
-    print(f"resolved wad report saved: {resolved_report_output}")
-    print(f"timing summary saved: {timing_output}")
+    print(f"耗时与回填统计已写入 {_report_path(timing_output)}")
+    if timing_payload["failure_count"]:
+        raise SystemExit("部分 WAD 或 BIN 读取失败，逐项原因见 WAD 报告中的 failures。")
 
 
 if __name__ == "__main__":

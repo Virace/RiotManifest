@@ -5,186 +5,86 @@
 [![PyPI - Downloads](https://img.shields.io/pypi/dm/riotmanifest?logo=pypi&logoColor=white)](https://pypi.org/project/riotmanifest/)
 [![Release Workflow](https://github.com/Virace/RiotManifest/actions/workflows/python-publish.yml/badge.svg)](https://github.com/Virace/RiotManifest/actions/workflows/python-publish.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/Virace/RiotManifest?logo=github)](https://github.com/Virace/RiotManifest/releases)
+RiotManifest 用于查询 Riot 的 RMAN 2.0 / 2.1 清单。可以按偏移读一个 WAD 的几字节，也可以按清单下载、验证和增量更新客户端。Python 和浏览器共用 Rust 索引及区间规划。WAD、BIN 和音频容器的解析由 [league-tools](https://pypi.org/project/league-tools/) 负责。
 
-面向 Riot manifest（RMAN）的解析、并发下载、增量更新、WAD 按需提取与差异分析工具。
+**Python 3.0.0 与 2.x 接口不兼容。** 升级前请阅读[发布说明](docs/release-3.0.0.md)和[迁移指南](#从-2x-迁移)。
 
-- [安装](#安装)
-- [30 秒上手](#30-秒上手)
-- [常见任务](#常见任务)
-- [实践建议](#实践建议)
-- [文档导航](#文档导航)
-- [维护者](#维护者)
-- [感谢](#感谢)
-- [许可证](#许可证)
+## 从清单读取文件
 
-## 安装
-
-```bash
-pip install riotmanifest
-```
-
-如需启用可选的边缘 IP 优选层（见 [docs/edge.md](docs/edge.md)）：
-
-```bash
-pip install riotmanifest[edge]
-```
-
-## 30 秒上手
-
-最常用的下载入口是 `PatcherManifest`：
+使用 CPython 3.10 或更高版本，执行 `python -m pip install "riotmanifest==3.0.0"`。需要节点优选时安装 `riotmanifest[edge]==3.0.0`。使用兼容 wheel 无需本机编译。从源码构建需安装 Rust stable、平台 C/C++ 编译工具和 uv，在仓库根目录执行 `uv sync --locked`。
 
 ```python
-import asyncio
-from riotmanifest import PatcherManifest
+from riotmanifest import Manifest
 
+url = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/71598DE0893FA296.manifest"
+path = "DATA/FINAL/Champions/Yasuo.zh_CN.wad.client"
 
-async def main() -> None:
-    manifest = PatcherManifest(
-        "https://lol.secure.dyn.riotcdn.net/channels/public/releases/CB3A1B2A17ED9AAB.manifest",
-        path="./out",
-        bundle_urls=[
-            "https://lol.dyn.riotcdn.net/channels/public/bundles/",
-            "https://lol.secure.dyn.riotcdn.net/channels/public/bundles/",
-        ],
-    )
-
-    files = list(manifest.filter_files(flag="zh_CN", pattern="wad.client"))
-    await manifest.download_files_concurrently(files)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+with Manifest(url, expected_id=0x71598DE0893FA296) as manifest:
+    file = manifest.files[path]
+    print(file.size, file.plan([(1038, 4)]).transfer_bytes)
+    with file.open() as stream:
+        print(stream.read_at(1038, 4).hex())  # 09ab28b5
+    print(manifest.stats)
 ```
 
-默认并发为 `16`。`bundle_urls` 为可选参数，传入多个等价镜像地址时会自动分摊请求并在重试时切换域名；单一地址可继续用 `bundle_url`。更多下载策略参数见 [docs/manifest.md](docs/manifest.md)。
+这次读取跨两个 RMAN 分片。打开文件时只查询索引，读取时才取覆盖目标的压缩区间，解压和验证后返回 4 字节。无需安装游戏或保存整份 WAD。原始清单的网络开销另计。
 
-## 常见任务
+- 完全离线时使用 `Manifest("game.manifest", range_source="bundles")`，目录中使用 `<16 位大写十六进制 ID>.bundle` 文件名。
+- Python 同步流、异步请求、取消和缓存见[区间读取](docs/reader.md)。读取皮肤或语音时，由应用把文件源交给 league-tools 3.0，见 [WAD 提取](docs/extractor.md)。
+- 浏览器使用 [Web 包](docs/web.md)，支持本地字节、Fetch 和 Worker，64 位字段用 `bigint`。跨域响应未公开 `Content-Range` 时，默认严格模式会明确失败。
+- GAME 版本接口缺少浏览器跨域许可。纯前端可[手填清单 ID](docs/web.md#从原始清单开始)，自动更新可由 [Node.js 或 Python 后端查询](docs/web.md#在网页中发现-game-版本)。
 
-### 1. 批量下载 manifest 中的文件
+## 选择要做的操作
 
-- 入口：`PatcherManifest`
-- 适合批量拉取 `wad.client`、语言包、配置文件
-- 无状态下载：不读写本地状态目录 `.rman/`，也不清理目录内其他文件
+| 任务 | Python 入口 | 说明 |
+| --- | --- | --- |
+| 查语言、路径和物理分片 | `Manifest.files`、`filter_files`、`chunk_locations` | [清单与下载](docs/manifest.md) |
+| 估算流量、完整下载 | `plan_download(manifest, files)`、`await manifest.download(files, output_dir)` | [作业规划与进度](docs/manifest.md#批量下载) |
+| 仅验证、修复或增量更新 | `await ManifestUpdater(manifest, output_dir).sync(...)`、`sync_many` | [状态和原件保护](docs/update.md) |
+| 比较两个版本的文件 | `diff_manifests` | [文件差异](docs/diff.md) |
+| 查询 LoL 区域、版本和清单 | `LeagueManifestResolver`、`LeagueManifestInspector` | [游戏版本](docs/game.md) |
+| 优选批量下载节点 | `EdgeSelector` | [边缘优选](docs/edge.md) |
 
-### 2. 增量更新 / 修复本地文件
+## 从 2.x 迁移
 
-```python
-from riotmanifest import ManifestUpdater
+- 用 `Manifest(source)` 打开清单，下载时显式传入输出目录。文件和分片是绑定到原生索引的只读视图。没有纯 Python 回退或旧类名适配层。
+- 游戏入口从 `riotmanifest.game` 导入。基础安装可独立解析、读取、比较、下载和更新。节点优选可另装 `edge`。3.0 移除了 `wad` 扩展和 `WADExtractor`，批量提取和 [BIN 路径回填](docs/diff.md#diff_wad_headers) 见仓库里的[双库调用示例](scripts/wad/)。
+- 用 `ManifestError.code` 和 `.stage` 判断失败，用进度回调显示传输和复用量。日志使用标准库 `logging`，默认静默。见[日志与排错](docs/diagnostics.md)。
+- 3.0 使用新的安装状态。旧记录无法授权跳过验证、移动或删除文件。首次迁移建议先运行 `SyncMode.VERIFY_ONLY`，了解缺口后选择同步范围。见[更新说明](docs/update.md)。
 
-updater = ManifestUpdater(manifest)
-result = await updater.sync(files)
-print(result.downloaded_bytes, result.reused_bytes)
+## 开发与构建
+
+| 目录 | 用途 |
+| --- | --- |
+| `crates/rman-core/` | Python 与 Web 共用的 RMAN 索引、区间规划和校验规则 |
+| `crates/rman-native/`、`crates/rman-python/`、`src/riotmanifest/` | 原生执行、PyO3 绑定和 Python 公共接口 |
+| `crates/rman-wasm/`、`web/` | Wasm 绑定和 TypeScript 读取器，包含 Fetch、缓存和 Worker |
+| `tests/`、`web/test/`、`scripts/` | Python 测试、Web 测试、实网验证及维护脚本 |
+
+在仓库根目录执行以下命令。
+
+```sh
+uv sync --locked --all-extras
+uv run --locked --all-extras pytest -q
+uv run --locked --all-extras ruff check
+cargo fmt --all --check
+cargo test --workspace --locked
+uv build --no-sources
 ```
 
-- 本地已有文件会逐 chunk 校验复用，仅下载缺失或变化部分
-- 默认在输出目录维护 `.rman/installed.json`，记录受管文件以加速跳过与清理，不会动目录内陌生文件；传入 `archive=False` 可关闭状态管理
-- 需要同时同步多个清单（如 LCU + GAME）并汇总统一进度时，使用 `sync_many`
-- 详见 [docs/update.md](docs/update.md)
+Web 使用 Node.js 24 和 `wasm32-unknown-unknown` 目标。
 
-### 3. 从 WAD 中按需提取少量文件
-
-```python
-from riotmanifest import PatcherManifest, WADExtractor
-
-manifest = PatcherManifest(manifest_url, path="")
-extractor = WADExtractor(manifest)
-
-data = extractor.extract_files(
-    {
-        "DATA/FINAL/Champions/Ahri.wad.client": [
-            "data/characters/ahri/skins/skin0.bin",
-        ]
-    }
-)
+```sh
+rustup target add wasm32-unknown-unknown
+npm --prefix web ci --ignore-scripts
+npm --prefix web run build
+npm --prefix web test
+npm --prefix web run size
 ```
 
-详见 [docs/extractor.md](docs/extractor.md)。
+根目录的 `dist/` 存放 Python wheel 和源码包。Web 构建输出到 `web/dist/`，浏览器直接加载其中的 JS 和 Wasm。需要 npm 压缩包时，在根目录已有 `dist/` 的情况下运行 `npm pack ./web --pack-destination dist --ignore-scripts`。两端编译 Rust 时共用 Cargo 的 `target/`，该目录可重新生成。实网演练、基准和差异报告默认写入 `.temp/` 下各自的子目录。
 
-### 4. 比较两个版本的 manifest / WAD 差异
-
-```python
-from riotmanifest import diff_manifests, diff_wad_headers
-
-manifest_report = diff_manifests(old_manifest, new_manifest, flags="zh_CN", pattern="wad.client")
-changed_wads = [entry.path for entry in manifest_report.changed]
-wad_report = diff_wad_headers(manifest_report=manifest_report, target_wad_files=changed_wads)
-```
-
-详见 [docs/diff.md](docs/diff.md)。
-
-### 5. 获取指定 LoL 区域当前可用的一对 LCU / GAME manifest
-
-```python
-from riotmanifest import LeagueManifestResolver
-
-resolver = LeagueManifestResolver()
-pair = resolver.resolve_manifest_pair("EUW")
-
-print(str(pair.version))  # 例如 16.5
-print(pair.lcu.url)
-print(pair.game.url)
-```
-
-> 默认匹配模式为 `VersionMatchMode.IGNORE_REVISION`（同补丁内选不高于 LCU build 的最新 GAME）。Riot 线上常出现 GAME 与 LCU 错峰更新的情况，`STRICT` 仅建议在要求 EXE / DLL build 完全一致时使用；需要同补丁最新 GAME 可改用 `PATCH_LATEST`。详见 [docs/game.md](docs/game.md)。
-
-### 6. 识别单个或两个 LoL manifest 的类型与版本
-
-```python
-from riotmanifest import LeagueManifestInspector
-
-inspector = LeagueManifestInspector()
-
-manifest = inspector.inspect_manifest(
-    "https://lol.secure.dyn.riotcdn.net/channels/public/releases/79CFFE595C2B0C01.manifest"
-)
-print(manifest.artifact_group)           # game
-print(manifest.version.display_version)  # 16.5.7511533
-
-pair = inspector.inspect_pair(
-    "https://lol.secure.dyn.riotcdn.net/channels/public/releases/8E78E3C2EFDB30F0.manifest",
-    "https://lol.secure.dyn.riotcdn.net/channels/public/releases/79CFFE595C2B0C01.manifest",
-)
-print(str(pair.version))  # 16.5
-```
-
-> `LeagueManifestInspector` 仅根据清单文件内容判断类型与版本，不依赖当前线上配置，也不验证上游来源可信度。当前 `riotmanifest.game` 仅支持英雄联盟（LoL）。
-
-## 实践建议
-
-### 下载
-
-- 默认并发 `16` 在大多数网络环境下即可打满带宽；弱网或机械硬盘环境可降到 `8~12`。
-- 只下载单个或少量文件时受请求延迟主导，速率低于批量下载属正常现象。
-- 建议配置 `bundle_urls` 双镜像域名，提升容错并支持重试跨域名切换。
-- 遇到劣质边缘节点或 DNS 异常时段，可启用可选的边缘 IP 优选层（见 [docs/edge.md](docs/edge.md)）。
-
-### 日志与错误处理
-
-- 库内日志默认关闭，不会污染调用方输出。
-- 排查问题时可开启：`from loguru import logger; logger.enable("riotmanifest")`，级别说明见 [docs/manifest.md](docs/manifest.md#日志)。
-- 结构化失败详情直接读取 `DownloadBatchError.failures` 或 `UpdateResult.failures`，无需解析日志。
-
-### WAD 提取与差异分析
-
-- `WADExtractor` 适合从 WAD 中按需提取少量小文件；单个 WAD 需要提取大量文件时，先下载完整 WAD 再本地解包通常更快。
-- 差异分析推荐按 `diff_manifests` → `diff_wad_headers` → `resolve_wad_diff_paths` 逐层深入；路径回填默认推荐 `extractor` 模式。
-
-### LoL 清单解析
-
-- `region` 优先传 `EUW`、`KR`、`PBE` 等主区域名（兼容 `EUW1` / `PBE1`）。
-- `str(pair.version)` 默认输出补丁号（如 `16.5`）；完整版本可读取 `pair.version.lcu.display_version` 或 `pair.version.game.display_version`。
-- 旧类名 `RiotGameData` 仍保留为兼容别名（会触发 `FutureWarning`），计划在 `v3.0.0` 移除。
-
-## 文档导航
-
-- [docs/API.md](docs/API.md)：完整 API 参考（签名、参数、返回值与模型字段）
-- [docs/manifest.md](docs/manifest.md)：Manifest 解析与并发下载
-- [docs/update.md](docs/update.md)：增量更新、进度事件与本地状态
-- [docs/extractor.md](docs/extractor.md)：WAD 按需提取
-- [docs/diff.md](docs/diff.md)：Manifest / WAD 差异分析与路径回填
-- [docs/game.md](docs/game.md)：LoL 清单解析、检查与版本匹配
-- [docs/edge.md](docs/edge.md)：可选边缘 IP 优选层
-- [docs/TESTING.md](docs/TESTING.md)：测试、真实冒烟与基准脚本
+[API 参考](docs/API.md)列出模块、参数和返回类型。[测试与基准](docs/TESTING.md)说明离线验证、实网演练、安装检查和性能计量。
 
 ## 维护者
 

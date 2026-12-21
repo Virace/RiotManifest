@@ -1,0 +1,15 @@
+[package]
+name = "rman-native"
+description = "Native Riot Manifest decoding, verification and file operations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+rman-core = { path = "../rman-core" }
+blake3 = "1.8"
+hmac = "0.12"
+rayon = "1.12"
+sha2 = "0.10"
+zstd = { version = "0.13", default-features = false }

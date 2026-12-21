@@ -2,22 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import re
+from os import PathLike, fspath
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from loguru import logger
-
+from riotmanifest.diagnostics import emit, operation_id
 from riotmanifest.utils.http_client import http_get_json
 
-PATCHLINES_URL = (
-    "https://clientconfig.rpg.riotgames.com/api/v1/config/public?namespace=keystone.products.league_of_legends.patchlines"
-)
+PATCHLINES_URL = "https://clientconfig.rpg.riotgames.com/api/v1/config/public?namespace=keystone.products.league_of_legends.patchlines"
 VERSION_SET_URL_TEMPLATE = "https://sieve.services.riotcdn.net/api/v1/products/lol/version-sets/{region}"
-
-# 兼容旧命名，后续内部实现统一使用更贴近语义的常量名。
-LCU_URL = PATCHLINES_URL
-GAME_URL_TEMPLATE = VERSION_SET_URL_TEMPLATE
 
 
 def first_value(values: Any) -> str | None:
@@ -41,9 +36,28 @@ def version_key(version: str) -> tuple[tuple[int, object], ...]:
 
 
 def extract_manifest_id(url: str) -> str:
-    """从 manifest URL 中提取 manifest_id."""
-    manifest_name = urlparse(url).path.rsplit("/", maxsplit=1)[-1]
-    return manifest_name.removesuffix(".manifest")
+    """取清单文件名中的标识，忽略 URL 查询参数和目录."""
+    try:
+        path = urlparse(url).path if url.lower().startswith(("http://", "https://")) else url
+    except ValueError:
+        return ""
+    name = path.replace("\\", "/").rsplit("/", maxsplit=1)[-1]
+    return name[: -len(".manifest")] if name.lower().endswith(".manifest") else name
+
+
+def expected_manifest_id(source: str | PathLike[str] | bytes) -> int | None:
+    """从 Riot 固定清单地址或本地文件名取得可校验的 64 位标识.
+
+    Args:
+        source: 清单地址、本地路径、已取出的标识或原始 RMAN 字节。
+
+    Returns:
+        完整的 16 位十六进制标识。自定义名称和原始字节不推测版本。
+    """
+    if isinstance(source, bytes):
+        return None
+    token = extract_manifest_id(fspath(source))
+    return int(token, 16) if re.fullmatch(r"[0-9a-fA-F]{16}", token) else None
 
 
 def extract_theme_patch_version(theme_manifest: str) -> str | None:
@@ -150,12 +164,29 @@ def _collect_region_aliases(*aliases: str | None, extra_aliases: list[str] | Non
     return ordered_aliases
 
 
-def fetch_lcu_data(*, url: str = LCU_URL) -> dict[str, dict[str, dict[str, Any]]]:
-    """从 LCU 接口拉取并返回 patchline 到配置映射."""
-    logger.debug("正在加载 LCU 数据")
+def fetch_lcu_data(
+    *, url: str = PATCHLINES_URL, operation: str | None = None
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """拉取客户端各 patchline 的配置.
+
+    Args:
+        url: clientconfig 完整地址。
+        operation: 关联本次区域发现的诊断标识。
+
+    Returns:
+        按 patchline 和配置 ID 索引的区域信息。
+    """
+    operation = operation or operation_id()
     data = http_get_json(url)
     if not isinstance(data, dict):
-        logger.warning("LCU 接口返回异常数据类型: {}", type(data))
+        emit(
+            "game",
+            logging.WARNING,
+            "invalid_patchlines",
+            operation_id=operation,
+            stage="discovery",
+            actual=type(data).__name__,
+        )
         return {}
 
     lcu_data: dict[str, dict[str, dict[str, Any]]] = {}
@@ -177,9 +208,7 @@ def fetch_lcu_data(*, url: str = LCU_URL) -> dict[str, dict[str, dict[str, Any]]
             region_data = config.get("region_data") or {}
             default_region = region_data.get("default_region")
             available_regions = [
-                region
-                for region in (region_data.get("available_regions") or [])
-                if isinstance(region, str)
+                region for region in (region_data.get("available_regions") or []) if isinstance(region, str)
             ]
             launcher_region = _extract_launcher_region(
                 ((config.get("launcher") or {}).get("arguments")) or []
@@ -238,10 +267,14 @@ def fetch_lcu_data(*, url: str = LCU_URL) -> dict[str, dict[str, dict[str, Any]]
         if patchline_configs:
             lcu_data[patchline_id] = patchline_configs
 
-    logger.debug(
-        "LCU 数据加载完成，patchline 数量={}，配置数量={}",
-        len(lcu_data),
-        sum(len(configs) for configs in lcu_data.values()),
+    emit(
+        "game",
+        logging.DEBUG,
+        "patchlines_loaded",
+        operation_id=operation,
+        stage="discovery",
+        patchlines=len(lcu_data),
+        configurations=sum(len(configs) for configs in lcu_data.values()),
     )
     return lcu_data
 
@@ -249,16 +282,18 @@ def fetch_lcu_data(*, url: str = LCU_URL) -> dict[str, dict[str, dict[str, Any]]
 def fetch_game_data(
     region: str,
     *,
-    url_template: str = GAME_URL_TEMPLATE,
+    url_template: str = VERSION_SET_URL_TEMPLATE,
     artifact_type: str = "lol-game-client",
     platform: str = "windows",
     published: bool | None = None,
+    operation: str | None = None,
 ) -> list[dict[str, str]]:
     """从 GAME 接口拉取并返回给定区域的候选版本列表.
 
     Args:
         region: version-set 区域标识。
         url_template: 请求地址模板。
+        operation: 关联本次区域发现的诊断标识。
         artifact_type: 目标 artifact 类型。
         platform: 目标平台。
         published: 是否只请求已发布条目；`None` 表示不附加该筛选。
@@ -288,5 +323,12 @@ def fetch_game_data(
         if item is not None:
             parsed.append(item)
 
-    logger.debug("GAME 区域 {} 加载完成，候选版本数={}", region, len(parsed))
+    emit(
+        "game",
+        logging.DEBUG,
+        "game_candidates_loaded",
+        operation_id=operation or operation_id(),
+        stage="discovery",
+        candidates=len(parsed),
+    )
     return parsed

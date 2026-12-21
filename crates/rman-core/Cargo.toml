@@ -1,0 +1,10 @@
+[package]
+name = "rman-core"
+description = "Shared Riot Manifest index, range planning and verification rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }

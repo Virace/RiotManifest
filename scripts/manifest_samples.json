@@ -1,0 +1,89 @@
+[
+  {
+    "manifest": "02E01938AE89B069",
+    "path": "Plugins/rcp-fe-lol-typekit/zh_CN-assets.wad",
+    "size": 1149,
+    "start": 366,
+    "length": 4,
+    "hashType": 4,
+    "hex": "1d7928b5",
+    "manifestSha256": "98937fba4f00117c5d196df1741bc26165113063cbabcbe23e1b101e76793b5b",
+    "compressedBytes": 514,
+    "index": {
+      "fileCount": 196,
+      "chunkCount": 97833,
+      "referenceCount": 171421,
+      "omitted": 115,
+      "physicalDigest": "9f399c73937e5c3d85ccfef117282408a62347033670e51e78b1618185967e24",
+      "fileDigest": "32ec7aa150e5943f7600dc3870f8e39f6b91282f23167f427729df12ff4f4947"
+    }
+  },
+  {
+    "manifest": "02E01938AE89B069",
+    "path": "system.yaml",
+    "size": 34746,
+    "start": 0,
+    "length": 32,
+    "hashType": 4,
+    "hex": "2d2d2d0d0a6170703a0d0a20206170705f6e616d653a204c6561677565436c69",
+    "manifestSha256": "98937fba4f00117c5d196df1741bc26165113063cbabcbe23e1b101e76793b5b",
+    "compressedBytes": 2563
+  },
+  {
+    "manifest": "65F094ADF9A65AD2",
+    "path": "DATA/FINAL/Champions/Yasuo.zh_CN.wad.client",
+    "size": 44934967,
+    "start": 1038,
+    "length": 4,
+    "hashType": 3,
+    "hex": "8f8e28b5",
+    "manifestSha256": "604f080ad18ae6ecd39a9b2dd7ffc143c936f35d60777e10a9c7acd026b8b478",
+    "compressedBytes": 3455,
+    "index": {
+      "fileCount": 4720,
+      "chunkCount": 1183956,
+      "referenceCount": 1600778,
+      "omitted": 254,
+      "physicalDigest": "07ab5a75706cbfdbd7b270a88a24e56a76b69f8f09111dcaa067becb43fbc332",
+      "fileDigest": "b0935c966cd24f5c03bea54ce767fd7cda0d5500cac7902b9302567bb14a4942"
+    }
+  },
+  {
+    "manifest": "71598DE0893FA296",
+    "path": "DATA/FINAL/Champions/Yasuo.zh_CN.wad.client",
+    "size": 46827562,
+    "start": 1038,
+    "length": 4,
+    "hashType": 4,
+    "hex": "09ab28b5",
+    "manifestSha256": "ca4080b2b2a474957c22050fc4df1ece7d64d1fe406db88a411a2142b888805b",
+    "compressedBytes": 3456,
+    "index": {
+      "fileCount": 4057,
+      "chunkCount": 619778,
+      "referenceCount": 1280203,
+      "omitted": 3836,
+      "physicalDigest": "8b7c1d1c3e13ccebb7a3daaa6b3d0cebe9fd1069df4f56181856ec75d8acf2cf",
+      "fileDigest": "9ac28724bc5042acccc295086721b48ec0969d9823d315709349d3b38441acd2"
+    }
+  },
+  {
+    "manifest": "BA80B75282F55531",
+    "path": "DATA/FINAL/Champions/Yasuo.zh_CN.wad.client",
+    "size": 44934967,
+    "start": 1038,
+    "length": 4,
+    "hashType": 4,
+    "hex": "8f8e28b5",
+    "manifestSha256": "d86cff1e75b44936a71520924abdd0ea4a403eae4b89f883dfffcc385e38263e",
+    "compressedBytes": 3455,
+    "index": {
+      "fileCount": 4720,
+      "chunkCount": 540896,
+      "referenceCount": 1255383,
+      "omitted": 4466,
+      "physicalDigest": "33327c31e697958da4c78f5ece8929f1f4256cba788c976c4bab559bfe296faf",
+      "fileDigest": "4862386187c0a840c83c3cfbdb93345e49d77302547df98586446f2f7b2b5a67"
+    }
+  }
+]
