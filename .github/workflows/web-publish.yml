@@ -1,0 +1,91 @@
+name: Publish Web Package
+
+on:
+  push:
+    tags:
+      - "web-v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "24"
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.event.created
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Verify Web release tag and main ancestry
+        if: github.event_name == 'push'
+        run: |
+          version="$(node -p "require('./web/package.json').version")"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF_NAME" != "web-v$version" ]]; then
+            echo "::error::Expected a stable web-vX.Y.Z tag matching web/package.json"
+            exit 1
+          fi
+          git merge-base --is-ancestor HEAD origin/main
+
+      - name: Build Wasm and TypeScript
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          npm --prefix web ci --ignore-scripts
+          npm --prefix web run build
+          npm --prefix web run size
+
+      - name: Pack and run offline tests against the archive
+        run: |
+          mkdir -p dist
+          npm pack ./web --pack-destination dist --ignore-scripts
+          tar -xzf dist/riotmanifest-*.tgz -C "$RUNNER_TEMP"
+          cp -r web/test "$RUNNER_TEMP/package/"
+          npm --prefix "$RUNNER_TEMP/package" test
+          (cd dist && sha256sum riotmanifest-*.tgz > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: riotmanifest-web
+          path: |
+            dist/riotmanifest-*.tgz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/riotmanifest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: riotmanifest-web
+          path: dist
+
+      - name: Publish the tested archive via npm Trusted Publishing
+        working-directory: dist
+        run: |
+          sha256sum --check SHA256SUMS
+          npm publish "./riotmanifest-${GITHUB_REF_NAME#web-v}.tgz" \
+            --ignore-scripts --access public --registry=https://registry.npmjs.org

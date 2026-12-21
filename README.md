@@ -72,7 +72,7 @@ cargo test --workspace --locked
 uv build --no-sources
 ```
 
-Web 使用 Node.js 24 和 `wasm32-unknown-unknown` 目标。
+Web 使用 Node.js 24 和 `wasm32-unknown-unknown` 目标，通过独立的 `web-vX.Y.Z` 标签[发布到 npm](docs/web.md#发布到-npm)。
 
 ```sh
 rustup target add wasm32-unknown-unknown
