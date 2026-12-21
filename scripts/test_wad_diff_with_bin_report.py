@@ -30,9 +30,9 @@ DEFAULT_NEW_MANIFEST_URL = (
 )
 DEFAULT_PATTERN = r"\.wad\.client$"
 DEFAULT_FLAGS = "zh_CN"
-DEFAULT_OUTPUT_REPORT_PATH = Path("out") / "manifest_diff_16_3_to_16_4_with_wad_sections.json"
-DEFAULT_OUTPUT_WAD_REPORT_PATH = Path("out") / "wad_diff_16_3_to_16_4_with_bin_report.json"
-DEFAULT_OUTPUT_TIMING_PATH = Path("out") / "wad_diff_16_3_to_16_4_with_bin_report_timing.json"
+DEFAULT_OUTPUT_REPORT_PATH = Path(".temp/wad-diff/manifest.json")
+DEFAULT_OUTPUT_WAD_REPORT_PATH = Path(".temp/wad-diff/wad.json")
+DEFAULT_OUTPUT_TIMING_PATH = Path(".temp/wad-diff/timing.json")
 DEFAULT_BIN_DATA_SOURCE_MODE = "extractor"
 TARGET_SECTION_STATUSES = {"added", "removed", "changed"}
 

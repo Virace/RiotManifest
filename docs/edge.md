@@ -22,7 +22,7 @@ async def download(manifest_path: str) -> None:
         async with EdgeSelector.for_manifest(manifest) as selector:
             manifest.resolver = selector.resolver
             files = manifest.filter_files(flag="zh_CN", pattern=r"\.wad\.client$")
-            await manifest.download(files, "./out")
+            await manifest.download(files, ".temp/edge-example")
 
 
 asyncio.run(download("game.manifest"))

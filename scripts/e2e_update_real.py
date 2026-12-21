@@ -1,7 +1,7 @@
 """用两代真实 GAME 清单验证分批安装、定点修复和跨算法更新.
 
 运行 uv run python scripts/e2e_update_real.py；可用 --samples 指定已下载的清单目录。
-验证目录默认保留在 .temp/rust-core-3/update/，每次使用独立目录。
+验证目录默认保留在 .temp/update-real/，每次使用独立目录。
 """
 
 from __future__ import annotations
@@ -147,7 +147,7 @@ def main() -> None:
     parser.add_argument("--samples", type=Path, help="包含两个 <ID>.manifest 的目录，默认从 Riot CDN 读取")
     parser.add_argument("--output", type=Path, help="尚未创建的独立测试目录")
     args = parser.parse_args()
-    output = args.output or Path(".temp/rust-core-3/update") / f"e2e-{uuid4().hex[:10]}"
+    output = args.output or Path(".temp/update-real") / f"e2e-{uuid4().hex[:10]}"
     print(f"本次验证目录 {output.resolve()}", flush=True)
 
     if args.samples:

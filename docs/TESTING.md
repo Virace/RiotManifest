@@ -84,7 +84,7 @@ Python 对照 2.10.7 的全部物理记录和每个文件的引用顺序。分�
 uv run --locked --all-extras python scripts/e2e_update_real.py
 ```
 
-固定 16.3 和 16.4 两代 GAME 清单，验证仅检查、首次安装、单字节损坏修复、失败不推进状态和 HKDF → BLAKE3 的增量更新。每步使用真实目标分片和独立 SHA-256 检查四个中文 WAD。可传 `--samples <目录>` 复用原始清单，Bundle 仍需网络。默认在 `.temp/rust-core-3/update/` 下建立新目录，或用 `--output` 指定尚未存在的目录。请勿传入实际安装目录。
+固定 16.3 和 16.4 两代 GAME 清单，验证仅检查、首次安装、单字节损坏修复、失败不推进状态和 HKDF → BLAKE3 的增量更新。每步使用真实目标分片和独立 SHA-256 检查四个中文 WAD。可传 `--samples <目录>` 复用原始清单，Bundle 仍需网络。默认在 `.temp/update-real/` 下建立新目录，或用 `--output` 指定尚未存在的目录。请勿传入实际安装目录。
 
 ## 规划与下载基准
 
@@ -92,8 +92,10 @@ uv run --locked --all-extras python scripts/e2e_update_real.py
 
 ```sh
 uv run --locked --all-extras python scripts/bench_downloader.py 71598DE0893FA296.manifest --flag '' --pattern '.*' --plan-only
-uv run --locked --all-extras python scripts/bench_downloader.py 71598DE0893FA296.manifest --flag '' --pattern '^compat-version-metadata\.json$' --rounds 3 --output-root .temp/download-bench/files --output-json .temp/download-bench/result.json --keep-output
+uv run --locked --all-extras python scripts/bench_downloader.py 71598DE0893FA296.manifest --flag '' --pattern '^compat-version-metadata\.json$' --rounds 3 --keep-output
 ```
+
+下载基准默认把报告写入 `.temp/download-bench/result.json`，保留的下载文件位于同目录的 `files/`。单独运行 `scripts/select_cdn_ip.py` 时，节点探测报告默认写入 `.temp/cdn-probe/report.json`。
 
 `--dry-run` 也只输出计划。用 `--flag zh_CN --pattern '\.wad\.client$' --max-files 3` 限制真实样本。省略 `--flag` 的默认筛选为 `ja_JP`。比较 `--gap-tolerance`、`--full-bundle-threshold`、`--bundle-urls` 和 `--concurrency` 时固定其余参数，记录设备、版本、节点、输入、轮次及缓存状态。
 
@@ -113,7 +115,7 @@ RIOT_TRANSPORT_BENCH_RUN=1 RIOT_TRANSPORT_MODE=both RIOT_TRANSPORT_ROUNDS=2 RIOT
 [版本检查示例](game.md#检查已有清单)给出 16.5 的固定 EUW1 Windows LCU / GAME 清单。核对 BIN 回填时，可指定单个 Akshan 中文 WAD。
 
 ```sh
-uv run --locked --all-extras python scripts/test_wad_diff_with_bin_report.py --old-manifest 65F094ADF9A65AD2.manifest --new-manifest BA80B75282F55531.manifest --target-wad DATA/FINAL/Champions/Akshan.zh_CN.wad.client --max-skin-id 0 --bin-data-source-mode extractor --output-report out/manifest.json --output-wad-report out/wad.json --output-timing out/timing.json
+uv run --locked --all-extras python scripts/test_wad_diff_with_bin_report.py --target-wad DATA/FINAL/Champions/Akshan.zh_CN.wad.client --max-skin-id 0
 ```
 
-默认按需读取条目。选择 `download_root_wad` 会下载完整根包，流量和磁盘需求见[差异分析](diff.md)。
+默认从 CDN 获取 GAME 16.3 和 16.4 清单，按需读取条目，向 `.temp/wad-diff/` 写入 `manifest.json`、`wad.json` 和 `timing.json`。已有本地清单时用 `--old-manifest` 和 `--new-manifest` 指定路径。选择 `download_root_wad` 会下载完整根包，流量和磁盘需求见[差异分析](diff.md)。

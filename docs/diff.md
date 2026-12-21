@@ -110,11 +110,11 @@ with (
 
 ```python
 # ManifestDiffReport：折叠 old_*/new_* 相同的字段
-manifest_report.dump_pretty_json("out/manifest_diff.json", collapse_equal_pairs=True)
+manifest_report.dump_pretty_json(".temp/wad-diff/manifest.json", collapse_equal_pairs=True)
 
 # WADHeaderDiffReport：可控制内嵌 manifest_report 的输出粒度（"full" / "summary" / "none"）
 resolved_report.dump_pretty_json(
-    "out/wad_diff.json",
+    ".temp/wad-diff/wad.json",
     collapse_manifest_equal_pairs=True,
     manifest_report_mode="summary",
 )

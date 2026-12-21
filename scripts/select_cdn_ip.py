@@ -40,7 +40,7 @@ DEFAULT_DOH_SOURCES: tuple[tuple[str, str, Mapping[str, str]], ...] = (
         {"accept": "application/dns-json"},
     ),
 )
-DEFAULT_OUTPUT_JSON = Path("out") / "cdn_ip_probe_report.json"
+DEFAULT_OUTPUT_JSON = Path(".temp/cdn-probe/report.json")
 DEFAULT_DOWNLOAD_PATH = "channels/public/releases/26E55582156E257F.manifest"
 DEFAULT_HOSTS_FILE = Path("/etc/hosts")
 DEFAULT_HOSTS_BACKUP_SUFFIX = ".riotmanifest.bak"

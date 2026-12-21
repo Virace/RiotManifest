@@ -63,7 +63,7 @@ async def main() -> None:
         plan = plan_download(manifest, files)
         print(plan.job_count, plan.total_bytes, plan.useful_bytes, plan.target_count)
         try:
-            result = await manifest.download(files, "out/game", progress_callback=progress)
+            result = await manifest.download(files, ".temp/download-example/game", progress_callback=progress)
         except DownloadBatchError as error:
             for item in error.failures:
                 print(item.paths, item.error.stage, item.error.code)
