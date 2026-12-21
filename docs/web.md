@@ -21,19 +21,24 @@ npm pack ./web --dry-run --ignore-scripts
 
 ## 从原始清单开始
 
-以下代码在静态页面的模块脚本中打开 GAME 16.24。示例适用于浏览器无法查看 CDN 的 `Content-Range`、但能读取 206 响应正文的情况。可见该响应头时优先使用默认的严格检查。
+**纯前端可直接手填 GAME 清单 ID。** 将下面的 `gameId` 换成 16 位十六进制字符串即可，无需查询版本号。示例使用 GAME 16.24。换清单后，文件路径、偏移和预期字节也可能变化。自动查询的限制见[在网页中发现 GAME 版本](#在网页中发现-game-版本)。
+
+在静态页面的模块脚本中运行。示例适用于浏览器无法查看 CDN 的 `Content-Range`、但能读取 206 响应正文的情况。可见该响应头时优先使用默认的严格检查。
 
 ```js
 import { Manifest, fetchBundles } from "./index.js";
 
 const base = "https://lol.secure.dyn.riotcdn.net/channels/public/";
-const response = await fetch(base + "releases/71598DE0893FA296.manifest");
+const gameId = "71598DE0893FA296"; // 也可取自输入框
+if (!/^[0-9a-f]{16}$/i.test(gameId)) throw new Error("GAME 清单 ID 无效");
+const expectedId = BigInt("0x" + gameId);
+const response = await fetch(base + "releases/" + gameId.toUpperCase() + ".manifest");
 if (!response.ok) throw new Error("RMAN HTTP " + response.status);
 const raw = new Uint8Array(await response.arrayBuffer());
 const path = "DATA/FINAL/Champions/Yasuo.zh_CN.wad.client";
 const ranges = [{ offset: 1038n, length: 4n }, { offset: 1039n, length: 1n }];
 const manifest = await Manifest.open(raw, {
-  expectedId: 0x71598DE0893FA296n,
+  expectedId,
   source: fetchBundles(base + "bundles/", { rangeCheck: "content" }),
 });
 
@@ -64,62 +69,9 @@ try {
 
 ## 在网页中发现 GAME 版本
 
-网页可以从同源地址读取一份版本记录，再按清单 ID 直连 Riot CDN。只需由应用提供版本号和清单 ID，RMAN 与 Bundle 仍由浏览器按需获取。已有确定版本时，直接使用[原始清单](#从原始清单开始)即可。
+网页跨域调用 GAME 版本接口 `https://sieve.services.riotcdn.net/api/v1/products/lol/version-sets/<区域>` 时，响应缺少 `Access-Control-Allow-Origin`，浏览器会[拦截版本 JSON](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS/Errors/CORSMissingAllowOrigin)。2026-12-21 实测，Chromium 对 EUW1、PBE1 均报告 `MissingAllowOriginHeader`。同一页面可以读取 LCU 的 `clientconfig`，也可以凭[已知清单 ID](#从原始清单开始)从 Riot CDN 获取 RMAN 和 Bundle。改用 `no-cors` 仍读不到正文，`rangeCheck` 只影响 Bundle 范围校验。
 
-### 为什么直接查询会失败
-
-2026-12-21 从本地页面对照测试，LCU 的 `clientconfig` 允许跨域读取。GAME 的 Sieve 接口在浏览器外返回 200 和有效 JSON，但响应缺少 `Access-Control-Allow-Origin`。Chromium 对 EUW1、PBE1 均报告 `MissingAllowOriginHeader`，页面只看到 `TypeError: Failed to fetch`。EUW1 增减 `q[published]=true` 的结果相同。
-
-- [CORS 拦截](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS/Errors/CORSMissingAllowOrigin)发生在页面取得版本 JSON 之前。实测 `mode: "no-cors"` 只得到 `opaque` 响应，状态 0，正文不可读。`rangeCheck: "content"` 只适用于可读的 Bundle 响应。
-- 配置中的 `patch_artifacts` 提供 GAME 的查询参数。不要把 `secondary_patchlines` 中的 `game_patch` 当作当前清单。实测 Windows 正式服和 PBE 都指向同一份 `A7C273F1209CB831`，其 HTTP `Last-Modified` 为 2020-05-08。
-
-### 由应用提供同源版本记录
-
-例如在静态站点构建时，用 Python 的[版本解析器](game.md#按区域发现清单)生成 `euw.json` 并与网页放在一起。每次更新版本时重新生成，失败时保留上次成功的完整配对。需要实时查询时，可让应用后端按区域返回同样的 JSON。读取期间固定这份记录，避免混用不同版本。
-
-```python
-import json
-from pathlib import Path
-
-from riotmanifest.game import LeagueManifestResolver
-
-pair = LeagueManifestResolver().resolve_manifest_pair("EUW")
-record = {
-    "region": pair.region,
-    "lcu": pair.lcu.manifest_id,
-    "game": pair.game.manifest_id,
-    "version": pair.version.game.normalized_build,
-}
-Path("euw.json").write_text(json.dumps(record), encoding="utf-8")
-```
-
-浏览器从这份记录取得 GAME ID，打开清单时核对 `expectedId`。下面沿用 Riot CDN 隐藏范围头时的显式内容校验。
-
-```js
-import { Manifest, fetchBundles } from "./index.js";
-
-const response = await fetch("./euw.json", { cache: "no-cache" });
-if (!response.ok) throw new Error("版本查询失败 " + response.status);
-const { region, game, version } = await response.json();
-if (region !== "EUW" || typeof game !== "string" || !/^[0-9a-f]{16}$/i.test(game)) {
-  throw new Error("清单标识无效");
-}
-
-const base = "https://lol.secure.dyn.riotcdn.net/channels/public/";
-const raw = await fetch(base + "releases/" + game + ".manifest");
-if (!raw.ok) throw new Error("RMAN HTTP " + raw.status);
-const manifest = await Manifest.open(new Uint8Array(await raw.arrayBuffer()), {
-  expectedId: BigInt("0x" + game),
-  source: fetchBundles(base + "bundles/", { rangeCheck: "content" }),
-});
-try {
-  console.log(region, version, manifest.summary);
-} finally {
-  manifest.close();
-}
-```
-
-同次实测中，网页从 100 字节的 EUW 记录打开 `71598DE0893FA296`，查到 4,057 个文件。包内 `compat-version-metadata.json` 的版本主段为 `16.24.8469498`，与记录一致。版本记录的大小不含 RMAN 和 Bundle。
+需要自动更新时，可由 Node.js 后端查询 Sieve，或用 Python 的[版本解析器](game.md#按区域发现清单)生成配对记录。Node.js 24 的 `fetch` 实测对上述两个区域都返回 HTTP 200，可读取版本号和清单 ID。把 ID 以字符串传给网页即可，避免转换为 `Number` 丢失精度。配置中的 `secondary_patchlines.game_patch` 可能指向旧清单，不能用来判定当前版本。
 
 ## 数据源和校验
 
@@ -137,7 +89,7 @@ try {
 
 ## Worker 与异步续读
 
-`ManifestWorker` 在专用模块 Worker 中持有清单，适合避免大清单解析占用页面主线程。下面沿用前例的 `raw`、`path` 和 `base`，由上层解析器提供请求标识及区间。`readRequests` 原样保留每个标识，返回结果可按上层格式库的续读协议交回。它只处理区间，不依赖 league-tools 的具体版本。
+`ManifestWorker` 在专用模块 Worker 中持有清单，适合避免大清单解析占用页面主线程。下面沿用前例的 `raw`、`expectedId`、`path` 和 `base`，由上层解析器提供请求标识及区间。`readRequests` 原样保留每个标识，返回结果可按上层格式库的续读协议交回。它只处理区间，不依赖 league-tools 的具体版本。
 
 ```js
 import { readRequests } from "./index.js";
@@ -155,7 +107,7 @@ const worker = new ManifestWorker({
 const controller = new AbortController();
 try {
   await worker.open(raw, {
-    expectedId: 0x71598DE0893FA296n,
+    expectedId,
     source: { urls: base + "bundles/", rangeCheck: "content" },
     diagnosticLevel: "debug",
   });

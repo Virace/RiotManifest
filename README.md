@@ -32,6 +32,7 @@ with Manifest(url, expected_id=0x71598DE0893FA296) as manifest:
 - 完全离线时使用 `Manifest("game.manifest", range_source="bundles")`，目录中使用 `<16 位大写十六进制 ID>.bundle` 文件名。
 - Python 同步流、异步请求、取消和缓存见[区间读取](docs/reader.md)。需要选择具体皮肤或语音时，安装 `wad` 可选依赖，见 [WAD 提取](docs/extractor.md)。
 - 浏览器使用 [Web 包](docs/web.md)，支持本地字节、Fetch 和 Worker，64 位字段用 `bigint`。跨域响应未公开 `Content-Range` 时，默认严格模式会明确失败。
+- GAME 版本接口缺少浏览器跨域许可。纯前端可[手填清单 ID](docs/web.md#从原始清单开始)，自动更新可由 [Node.js 或 Python 后端查询](docs/web.md#在网页中发现-game-版本)。
 
 ## 选择要做的操作
 

@@ -22,6 +22,8 @@ print(pair.version.with_display_mode(VersionDisplayMode.LCU))
 
 只需要 LCU 地址时，调用 `resolver.get_lcu_manifest("EUW")`。返回的 `ManifestRef.url` 可传给 `Manifest`，此时还没有读取精确版本，`version` 为空。`resolver.list_game_candidates("EUW")` 可以查看 Sieve 当前发布窗口内的候选。需要固定一轮读取使用的版本时，复用 `pair.lcu.url` 和 `pair.game.url`。
 
+浏览器跨域读取 GAME 的 Sieve 接口会被 CORS 拦截。网页可以[直接填写清单 ID](web.md#从原始清单开始)，也可以由 Node.js 或 Python 后端查询后提供 `pair.game.manifest_id` 对应的十六进制字符串。详见 [Web 版本查询限制](web.md#在网页中发现-game-版本)。
+
 ### 匹配与显示
 
 `resolve_manifest_pair`、`resolve_version` 和 `inspect_pair` 默认使用 `VersionMatchMode.IGNORE_REVISION`。各模式都会先查找完全一致的 `normalized_build`。没有精确匹配时再根据模式处理。
