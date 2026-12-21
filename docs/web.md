@@ -62,6 +62,65 @@ try {
 - `readAt`、`readMany` 先检查整组区间，再按请求顺序交付独立的 `Uint8Array`。负数、溢出、越界分别报 `invalid_range`、`overflow` 和 `out_of_bounds`。文件尾允许零长度，空读不请求数据。单次交付总长度上限为 256 MiB，更大文件请分批读取。`prefetch(ranges, options)` 仅填充缓存，尚未启动的预取排在交互读取之后。
 - 通过 `{ signal: controller.signal }` 取消打开、读取或预取。关闭文件只影响这个句柄，关闭清单会作废所有句柄。取消一个等待者不会中断其他读者，最后一个等待者退出时撤销排队任务并通知来源中止。在同步解压或 Wasm 计算期间，取消要等控制权回到事件循环才会生效。
 
+## 在网页中发现 GAME 版本
+
+网页可以从同源地址读取一份版本记录，再按清单 ID 直连 Riot CDN。只需由应用提供版本号和清单 ID，RMAN 与 Bundle 仍由浏览器按需获取。已有确定版本时，直接使用[原始清单](#从原始清单开始)即可。
+
+### 为什么直接查询会失败
+
+2026-12-21 从本地页面对照测试，LCU 的 `clientconfig` 允许跨域读取。GAME 的 Sieve 接口在浏览器外返回 200 和有效 JSON，但响应缺少 `Access-Control-Allow-Origin`。Chromium 对 EUW1、PBE1 均报告 `MissingAllowOriginHeader`，页面只看到 `TypeError: Failed to fetch`。EUW1 增减 `q[published]=true` 的结果相同。
+
+- [CORS 拦截](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS/Errors/CORSMissingAllowOrigin)发生在页面取得版本 JSON 之前。实测 `mode: "no-cors"` 只得到 `opaque` 响应，状态 0，正文不可读。`rangeCheck: "content"` 只适用于可读的 Bundle 响应。
+- 配置中的 `patch_artifacts` 提供 GAME 的查询参数。不要把 `secondary_patchlines` 中的 `game_patch` 当作当前清单。实测 Windows 正式服和 PBE 都指向同一份 `A7C273F1209CB831`，其 HTTP `Last-Modified` 为 2020-05-08。
+
+### 由应用提供同源版本记录
+
+例如在静态站点构建时，用 Python 的[版本解析器](game.md#按区域发现清单)生成 `euw.json` 并与网页放在一起。每次更新版本时重新生成，失败时保留上次成功的完整配对。需要实时查询时，可让应用后端按区域返回同样的 JSON。读取期间固定这份记录，避免混用不同版本。
+
+```python
+import json
+from pathlib import Path
+
+from riotmanifest.game import LeagueManifestResolver
+
+pair = LeagueManifestResolver().resolve_manifest_pair("EUW")
+record = {
+    "region": pair.region,
+    "lcu": pair.lcu.manifest_id,
+    "game": pair.game.manifest_id,
+    "version": pair.version.game.normalized_build,
+}
+Path("euw.json").write_text(json.dumps(record), encoding="utf-8")
+```
+
+浏览器从这份记录取得 GAME ID，打开清单时核对 `expectedId`。下面沿用 Riot CDN 隐藏范围头时的显式内容校验。
+
+```js
+import { Manifest, fetchBundles } from "./index.js";
+
+const response = await fetch("./euw.json", { cache: "no-cache" });
+if (!response.ok) throw new Error("版本查询失败 " + response.status);
+const { region, game, version } = await response.json();
+if (region !== "EUW" || typeof game !== "string" || !/^[0-9a-f]{16}$/i.test(game)) {
+  throw new Error("清单标识无效");
+}
+
+const base = "https://lol.secure.dyn.riotcdn.net/channels/public/";
+const raw = await fetch(base + "releases/" + game + ".manifest");
+if (!raw.ok) throw new Error("RMAN HTTP " + raw.status);
+const manifest = await Manifest.open(new Uint8Array(await raw.arrayBuffer()), {
+  expectedId: BigInt("0x" + game),
+  source: fetchBundles(base + "bundles/", { rangeCheck: "content" }),
+});
+try {
+  console.log(region, version, manifest.summary);
+} finally {
+  manifest.close();
+}
+```
+
+同次实测中，网页从 100 字节的 EUW 记录打开 `71598DE0893FA296`，查到 4,057 个文件。包内 `compat-version-metadata.json` 的版本主段为 `16.24.8469498`，与记录一致。版本记录的大小不含 RMAN 和 Bundle。
+
 ## 数据源和校验
 
 `fetchBundles(base, options)` 在目录后拼接十六位大写十六进制 ID 和 `.bundle`，发单段 HTTP Range。仅合并同一 Bundle 中命中且连续的分片，不额外跨越空隙。合并后最多 1 MiB 压缩数据、4 MiB 展开数据，超过合并预算的单片单独取回。
@@ -169,4 +228,4 @@ Windows x64、Ryzen 9 3950X、Node 24.22.2，五轮独立进程交错测量。�
 
 2026-12-21 的内置浏览器实测中，`DecompressionStream("zstd")` 探测未通过，按需加载的 JS 回退成功读取全部五个样本。LCU 16.24 跨片得到 `1d 79 28 b5`，GAME 16.3 的 HKDF 和 16.4 的 BLAKE3 均得到 `8f 8e 28 b5`，GAME 16.24 的 Worker 得到 `09 ab 28 b5`。
 
-同次跨域测试中，`lol.secure.dyn.riotcdn.net` 和 `lol.dyn.riotcdn.net` 均能读取原始清单，LCU 请求返回 206 和 514 字节，脚本读取 `Content-Range` 得到 `null`。默认模式报 `range_unavailable`，显式内容模式读取成功。LCU 配置接口返回 200，GAME 版本接口的 Fetch 抛出 `TypeError`。这些结果受浏览器、来源和 CDN 配置影响，应用应自行提供固定清单并按目标环境验证。
+同次跨域测试中，`lol.secure.dyn.riotcdn.net` 和 `lol.dyn.riotcdn.net` 均能读取原始清单，LCU 请求返回 206 和 514 字节，脚本读取 `Content-Range` 得到 `null`。默认模式报 `range_unavailable`，显式内容模式读取成功。版本查询的单独限制见[在网页中发现 GAME 版本](#在网页中发现-game-版本)。
