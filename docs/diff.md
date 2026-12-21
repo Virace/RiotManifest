@@ -12,7 +12,8 @@ with (
     Manifest(base + "65F094ADF9A65AD2.manifest") as old,
     Manifest(base + "BA80B75282F55531.manifest") as new,
 ):
-    report = diff_manifests(old, new, flags="zh_CN", pattern=r"\.wad\.client$")
+    report = diff_manifests(old, new, flags="zh_CN", hash_type_mismatch_mode="loose")
+    report.dump_pretty_json(".temp/manifest-diff/zh_CN.json", collapse_equal_pairs=True)
     print(report.summary)
     for file in report.changed[:5]:
         print(file.path, file.changed_fields)

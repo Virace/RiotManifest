@@ -68,6 +68,14 @@ npm --prefix web run smoke
 
 Python 也可用 `--samples <目录>` 仅读本地清单。附加 `--bundles <目录>` 可在本地读取完整 Bundle 的指定位置，附加 `--online` 则只从 CDN 读取缺少本地来源的部分。Web 的 `smoke` 为显式联网检查。
 
+需要连同当前版本配对和 WAD 提取一起验证时，使用下面的命令。
+
+```sh
+uv run --locked --all-extras python scripts/check_manifest_samples.py --online --game
+```
+
+`--game` 先查询 EUW 的实时 LCU / GAME 配对，输出版本和清单地址。随后复用固定的 GAME 16.4 样本，按需提取 Annie 的 `skin0.bin` 到 `skin100.bin`。允许部分编号不存在，至少要有 3 个非空结果，失败项按错误码汇总。这一步需要 `wad` 依赖，实时清单和皮肤读取流量另计。传入 `--samples` 只复用固定清单，实时配对仍需联网。
+
 Python 对照 2.10.7 的全部物理记录和每个文件的引用顺序。分片摘要按小端 `<QQQII` 编码 Bundle ID、Chunk ID、压缩偏移、压缩长度和展开长度。文件摘要按完整路径排序，保留长度、语言、链接、引用数及每个文件的有序分片摘要。真实区间的字节来自独立解压。缺省和显式参数的差异另用 `tests/rman_sample.py` 构造不同算法的参数表验证。不要从待验实现重新生成预期值。
 
 ## 下载、修复与跨版本更新

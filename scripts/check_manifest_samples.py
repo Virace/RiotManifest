@@ -1,4 +1,4 @@
-"""复核 2.x 记录的四份 RMAN 结构与跨分片字节。默认只读已有清单."""
+"""复核固定 RMAN 的结构与跨分片字节，可选实网版本配对和 WAD 提取。默认只读已有清单."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import struct
+from collections import Counter
 from collections.abc import Iterable
 from itertools import groupby
 from operator import itemgetter
@@ -17,6 +18,8 @@ from riotmanifest.utils.http_client import http_get_bytes
 
 _BASE = "https://lol.secure.dyn.riotcdn.net/channels/public/"
 _CHUNK = struct.Struct("<QQQII")
+_GAME_16_4 = "BA80B75282F55531"
+_MIN_SKINS = 3
 
 
 def _digest(chunks: Iterable[Chunk]) -> str:
@@ -68,16 +71,47 @@ def _check_range(manifest: Manifest, sample: dict[str, Any]) -> None:
         _check("requests", manifest.stats.requests, before)
 
 
+def _check_annie(manifest: Manifest) -> None:
+    """在固定 GAME 16.4 中按需提取皮肤，允许部分编号不存在."""
+    from riotmanifest.extractor import WADExtractor
+
+    wad = "DATA/FINAL/Champions/Annie.wad.client"
+    paths = [f"data/characters/Annie/skins/skin{index}.bin" for index in range(101)]
+    with WADExtractor(manifest) as extractor:
+        result = extractor.extract_files({wad: paths})
+    success = sum(1 for data in result.files.get(wad, {}).values() if data)
+    failures = Counter(failure.code for failure in result.failures)
+    print(f"{wad}  非空 {success}/{len(paths)}  失败原因 {dict(failures)}", flush=True)
+    if success < _MIN_SKINS:
+        raise RuntimeError(f"{wad} 至少需要 {_MIN_SKINS} 个非空条目，实际 {success} 个")
+
+
+def _check_current_pair() -> None:
+    """从当前 EUW 发布窗口解析一对清单，版本随上游变化."""
+    from riotmanifest.game import LeagueManifestResolver
+
+    pair = LeagueManifestResolver().resolve_manifest_pair("EUW")
+    print(f"EUW LCU   {pair.version.lcu.normalized_build}  {pair.lcu.url}")
+    print(f"EUW GAME  {pair.version.game.normalized_build}  {pair.game.url}")
+
+
 def main() -> None:
     """检查固定样本。只有显式提供 --online 时允许访问 CDN."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--samples", type=Path, help="已有的 <ID>.manifest 文件目录")
     parser.add_argument("--bundles", type=Path, help="离线 Bundle 目录，提供后同时核对区间")
     parser.add_argument("--online", action="store_true", help="允许从 CDN 读取未指定本地来源的清单或区间")
+    parser.add_argument("--game", action="store_true", help="另查当前 EUW 版本并提取 Annie 皮肤，需 --online 和 wad 依赖")
     args = parser.parse_args()
+    if args.game and not args.online:
+        parser.error("--game 会查询实时版本，请同时指定 --online")
     if not args.samples and not args.online:
         parser.error("请提供 --samples 或启用 --online")
     samples = json.loads(Path(__file__).with_name("manifest_samples.json").read_bytes())
+    if args.game:
+        if not any(row["manifest"] == _GAME_16_4 for row in samples):
+            raise ValueError(f"缺少 Annie 提取所需的 GAME 16.4 样本 {_GAME_16_4}")
+        _check_current_pair()
     for identity, group in groupby(samples, key=itemgetter("manifest")):
         rows = list(group)
         name = identity + ".manifest"
@@ -92,6 +126,8 @@ def main() -> None:
                 for row in rows:
                     _check_range(manifest, row)
                     reads += 1
+            if args.game and identity == _GAME_16_4:
+                _check_annie(manifest)
             print(
                 f"{identity}  文件 {manifest.file_count}  引用 {manifest.reference_count}  区间 {reads}  "
                 f"传输 {manifest.stats.transferred_bytes} B",
