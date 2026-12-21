@@ -26,7 +26,8 @@ with Manifest(url) as manifest:
 
 - `manifest.open(path)`、`manifest.open(file)` 和 `file.open()` 都会返回带独立游标的 `FileSource`。文件视图固定到所属清单。切换版本时重新取文件，混用文件视图会抛出 `version_mismatch`。
 - `read_at(offset, length)` 返回 `[offset, offset + length)` 内的原始文件字节。`read_many(ranges)` 先检查整组输入，然后按请求顺序返回 `list[bytes]`，包括重复项和空段。合法的文件尾空读返回 `b""`。负数、超过无符号 64 位、加法溢出或越界均在发出请求前失败。
-- `read_at` 和 `read_many` 保持普通流游标不变。需要可定位流时直接使用 `read`、`readinto`、`seek`、`tell`，也可套用 `io.BufferedReader`。普通 `read(n)` 最多返回到文件尾，`read()` 会读取剩余全部字节。并发读取推荐用精确区间接口。
+- `read_at` 和 `read_many` 保持普通流游标不变。需要可定位流时直接使用 `read`、`readinto`、`seek`、`tell`，也可套用 `io.BufferedReader`。普通 `read(n)` 最多返回到文件尾，`read()` 会读取剩余全部字节。
+- `FileSource` 和每层 `window()` 都声明 `concurrent_reads = True`。多个线程可以在同一源上独立调用 `read_at`、读取 `version` 和 `size`。同一游标的 `read`、`readinto`、`seek`、`tell` 需串行使用。借用方仍需在源和清单有效期内完成读取，不能用长度或能力标记判断源是否有效。
 - `stream.window(offset, length)` 创建借用窗口，所有偏移相对窗口起点，`size` 为窗口长度，`name` 保留原文件的逻辑路径。关闭子窗口不影响父窗口，关闭父窗口或清单会使其下所有窗口失效。
 - 上层读取器可保存 `stream.version`，在命中缓存时再次取值核对。它由清单 ID、文件索引、在完整文件中的起点和窗口长度组成，移动游标不影响结果。取值不读正文，源失效后抛出 `read/closed`。`manifest.version` 只表示 RMAN 格式版本。
 

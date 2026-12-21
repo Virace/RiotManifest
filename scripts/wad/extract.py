@@ -148,7 +148,7 @@ def extract_files(manifest: Manifest, targets: _Targets) -> ExtractionResult[byt
 def extract_files_to_disk(manifest: Manifest, targets: _Targets, output_dir: str | PathLike[str]) -> ExtractionResult[Path]:
     """全批次检查命名冲突，每个成功条目单独原子替换."""
     root = Path(output_dir).absolute()
-    targets = {wad: tuple(dict.fromkeys(paths)) for wad, paths in targets.items()}
+    targets = {wad: tuple(dict.fromkeys((paths,) if isinstance(paths, str) else paths)) for wad, paths in targets.items()}
     names, rejected = _plan_outputs(root, targets)
 
     def save(wad: str, path: str, data: bytes) -> Path:
@@ -172,7 +172,7 @@ def _extract(
     results: dict[str, dict[str, _T | None]] = {}
     failures: list[ExtractionFailure] = []
     for name, paths in targets.items():
-        values: dict[str, _T | None] = dict.fromkeys(paths)
+        values: dict[str, _T | None] = dict.fromkeys((paths,) if isinstance(paths, str) else paths)
         results[name] = values
         pending = []
         context = {"manifest_id": manifest.manifest_id}

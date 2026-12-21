@@ -24,24 +24,28 @@ Python 负责选择路径和组织报告。一次提交两侧文件行号，Rust
 | 参数 | 默认值 | 选择规则 |
 | --- | --- | --- |
 | `old_manifest`、`new_manifest` | 必填 | 已打开的 `Manifest`、路径、URL 或完整 RMAN 字节 |
-| `flags`、`pattern` | `None` | 单个或多个语言标记，路径正则忽略大小写 |
+| `flags`、`pattern` | `None` | 单个或多个语言标记，空集合不选任何文件（即使允许公共文件），路径正则忽略大小写 |
 | `include_unflagged_when_flags` | `False` | 有语言筛选时附带公共文件 |
 | `filter_source` | `"both"` | 各自筛选。设为 `"old"` 或 `"new"` 时，以指定侧的筛选结果匹配另一侧 |
-| `target_files` | `None` | 非空时按指定路径比较，忽略正则、语言和过滤基准，并保留未变化项 |
+| `target_files` | `None` | 单字符串是一条路径，空集合或归一化后为空时不选文件。指定时按路径比较，忽略正则、语言和过滤基准，并保留未变化项 |
 | `include_unchanged` | `False` | 保留未变化的文件条目 |
 | `detect_moves` | `True` | 用大小、链接和有序内容摘要从新增与删除项中推测路径变化 |
 | `hash_type_mismatch_mode` | `"loose"` | 见下方算法迁移说明 |
 | `overlap_warning_threshold` | `0.10` | 公共路径重叠率低于阈值时附加告警 |
 
-16.3 与 16.4 使用不同的分片算法。默认 `loose` 跳过跨算法 ID 比较，仍比较其他属性并在 `summary.warnings` 标明跳过的数量。这种情况下未报告修改也不能证明正文相等。`strict` 将算法变更计入修改。缺少可验证的算法会抛出结构化错误。需要确定本地内容能否复用时，直接用目标版本执行[逐片验证](update.md)。
+16.3 与 16.4 使用不同的分片算法。默认 `loose` 跳过跨算法 ID 比较，仍比较其他属性并在 `summary.warnings` 标明跳过的数量。每个跳过的条目都有 `chunk_compare_skip_reason="hash_type_mismatch"`。有明确元数据差异时仍归 `changed`，其余归 `unverified`，默认也会返回。两组都不能据此判断正文相等。`strict` 将算法变更计入修改。缺少可验证的算法会抛出结构化错误。需要确定本地内容能否复用时，直接用目标版本执行[逐片验证](update.md)。
 
-报告 `ManifestDiffReport` 提供 `summary`、`added`、`removed`、`changed`、`unchanged` 和 `moved`。计数反映实际保留的条目，完整未变数量可由 `total_common - changed_count` 计算。推测移动的路径仍计入新增和删除。报告只保存文件差异，不持有清单，条目没有 `section_diffs`。传入路径、URL 或字节时，函数负责关闭内部新建的清单。传入已打开的 `Manifest` 时，调用方负责关闭，可以继续复用分片缓存。
+报告 `ManifestDiffReport` 提供 `summary`、`added`、`removed`、`changed`、`unverified`、`unchanged` 和 `moved`。计数反映实际保留的条目，完整未变数量可由 `total_common - changed_count - unverified_count` 计算。推测移动的路径仍计入新增和删除。报告只保存文件差异，不持有清单，条目没有 `section_diffs`。传入路径、URL 或字节时，函数负责关闭内部新建的清单。传入已打开的 `Manifest` 时，调用方负责关闭，可以继续复用分片缓存。
 
 ## `diff_wad_headers`
 
 从这里开始使用仓库内的 [scripts/wad](../scripts/wad/) 示例。只需比较两个 WAD 目录时，用 league-tools 的 `old_snapshot.diff(new_snapshot, paths=...)` 即可。
 
 显式传入 `target_wad_files` 选择目标，空列表会触发 `ValueError`。调用方在同一组 `with` 内传入已打开的旧、新清单。回填前核对清单 ID 和顺序，不匹配时在读取 Bundle 前报 `version_mismatch`。只关心少量包内路径时，可用 `inner_paths` 缩小比较范围。
+
+`inner_paths=None` 比较全部目录组，字符串指定一项。空集合、空映射或映射中未列出的包不读目录。CLI 省略 `--target-wad` 时自动选择增删改和未核实的包，显式空目标报错。跨算法时可能读取大量目录，建议先限定目标。CLI 的 `--flags ""` 沿用取消语言筛选的约定。
+
+未核实的包也检查目录。有目录差异时组合状态升为 `changed`，否则保留 `unverified`。读取失败记 `error`。即使省略内嵌清单，`files` 仍保留 `manifest_status`、`chunk_compare_skip_reason`、`focused_paths` 和实际比较的组数 `compared_groups`（含被隐藏的未变组）。`summary.unverified_count` 只统计组合状态仍未核实的包。
 
 返回的 `WADHeaderDiffReport` 包含以下信息。
 
@@ -53,7 +57,7 @@ Python 负责选择路径和组织报告。一次提交两侧文件行号，Rust
 
 ## `resolve_wad_diff_paths`
 
-通过 BIN 的 `bank_units.bank_path` 把资源路径回填到对应的 `WADSectionDiffEntry.path`，返回新报告。默认只处理新增、删除、变更的 section。没有匹配路径的条目保持 `None`。多个语言包对应同一根包时，每个版本只需读取一次根包目录。猜测的皮肤 BIN 不存在时跳过，实际读取或解码失败记录在对应 WAD 的 `failures` 中。
+通过 BIN 的 `bank_units.bank_path` 把资源路径回填到对应的 `WADSectionDiffEntry.path`，返回新报告。默认只处理新增、删除、变更的 section。`include_section_statuses=[]` 不回填。没有匹配路径的条目保持 `None`。多个语言包对应同一根包时，每个版本只需读取一次根包目录。猜测的皮肤 BIN 不存在时跳过，实际读取或解码失败记录在对应 WAD 的 `failures` 中。
 
 ### BIN 数据来源模式（`bin_data_source_mode`）
 

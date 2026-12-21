@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from riotmanifest.manifest import File, Manifest
 
-ManifestDiffStatus = Literal["added", "removed", "changed", "unchanged"]
+ManifestDiffStatus = Literal["added", "removed", "changed", "unverified", "unchanged"]
 HashTypeMismatchMode = Literal["loose", "strict"]
 
 DEFAULT_OVERLAP_WARNING_THRESHOLD = 0.10
@@ -39,6 +39,7 @@ class ManifestDiffSummary:
     overlap_ratio_old: float
     overlap_ratio_new: float
     warnings: tuple[str, ...]
+    unverified_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,7 @@ class ManifestDiffEntry:
     old_chunk_digest: str | None
     new_chunk_digest: str | None
     changed_fields: tuple[str, ...]
+    chunk_compare_skip_reason: Literal["hash_type_mismatch"] | None = None
 
 
 @dataclass(frozen=True)
@@ -78,6 +80,7 @@ class ManifestDiffReport:
     changed: tuple[ManifestDiffEntry, ...]
     unchanged: tuple[ManifestDiffEntry, ...]
     moved: tuple[ManifestMovedEntry, ...]
+    unverified: tuple[ManifestDiffEntry, ...] = ()
 
     def to_dict(self, *, collapse_equal_pairs: bool = False) -> dict[str, Any]:
         """序列化为可 JSON 化的字典结构.
@@ -152,7 +155,7 @@ class ManifestDiffReport:
 
 def _collapse_equal_manifest_fields(payload: dict[str, Any]) -> dict[str, Any]:
     """合并 Manifest diff 条目中 `old_*` 与 `new_*` 相同的字段."""
-    for section_name in ("added", "removed", "changed", "unchanged"):
+    for section_name in ("added", "removed", "changed", "unverified", "unchanged"):
         section_entries = payload.get(section_name)
         if not isinstance(section_entries, (list, tuple)):
             continue
@@ -180,7 +183,7 @@ def diff_manifests(
     *,
     pattern: str | None = None,
     flags: str | Iterable[str] | None = None,
-    target_files: Iterable[str] | None = None,
+    target_files: str | Iterable[str] | None = None,
     include_unflagged_when_flags: bool = False,
     include_unchanged: bool = False,
     detect_moves: bool = True,
@@ -194,9 +197,9 @@ def diff_manifests(
         old_manifest: 旧版本清单，支持 Manifest 实例、路径、URL 或完整 RMAN 字节。
         new_manifest: 新版本清单，支持 Manifest 实例、路径、URL 或完整 RMAN 字节。
         pattern: 文件名正则过滤（忽略大小写）。
-        flags: 按 flag 过滤；支持字符串或字符串列表。
+        flags: 按 flag 过滤；支持字符串或字符串列表，空集合不选文件。
         target_files: 只比较指定路径集合（忽略大小写匹配）。
-            当该参数非空时，会直接按路径定位文件并忽略 `pattern/flags`。
+            空集合不选文件。该参数非 None 时，会直接按路径定位文件并忽略 `pattern/flags`。
         include_unflagged_when_flags: 当启用 flags 过滤时，是否保留无 flag 文件。
         include_unchanged: 是否返回未变化文件条目。
         detect_moves: 是否对新增/删除条目执行“路径迁移”推测。
@@ -204,7 +207,7 @@ def diff_manifests(
             `old` 表示使用旧清单过滤出的路径去匹配新清单。
             `new` 表示使用新清单过滤出的路径去匹配旧清单。
         hash_type_mismatch_mode: 当 `chunk_hash_types` 不一致时的处理策略。
-            `loose`（默认）：跳过 chunk_id 内容比较，避免跨 hash 算法迁移时误报；
+            `loose`（默认）：跳过 chunk_id 内容比较，没有明确变化时列入 unverified；
             `strict`：按 chunk_id 与 hash_type 严格比较，兼容旧行为。
         overlap_warning_threshold: 公共路径重叠率告警阈值。
 
@@ -219,16 +222,16 @@ def diff_manifests(
         new_manifest_obj = _open_manifest(new_manifest, stack)
         requested_targets = _normalize_target_files(target_files)
         effective_include_unchanged = include_unchanged or bool(requested_targets)
-        if flags is not None and not isinstance(flags, str):
-            flags = tuple(flags)
         warnings: list[str] = []
-        if requested_targets:
+        if target_files is not None:
             old_files = _collect_target_files(old_manifest_obj, requested_targets)
             new_files = _collect_target_files(new_manifest_obj, requested_targets)
             warnings_missing_targets = _build_missing_target_warnings(requested_targets, old_files, new_files)
             if filter_source != "both":
                 warnings.append("已提供 target_files，filter_source 将被忽略。")
         else:
+            if flags is not None and not isinstance(flags, str):
+                flags = tuple(flags)
             old_filtered = _collect_filtered_files(
                 old_manifest_obj,
                 pattern=pattern,
@@ -262,6 +265,7 @@ def diff_manifests(
         removed_entries: list[ManifestDiffEntry] = []
         changed_entries: list[ManifestDiffEntry] = []
         unchanged_entries: list[ManifestDiffEntry] = []
+        unverified_entries: list[ManifestDiffEntry] = []
         skipped_chunk_compare_count = 0
 
         # 宿主负责筛选和报告。按路径一次交付两侧文件索引，分片序列和内容比较留在 Rust。
@@ -281,6 +285,7 @@ def diff_manifests(
             "removed": removed_entries,
             "changed": changed_entries,
             "unchanged": unchanged_entries,
+            "unverified": unverified_entries,
         }
         for path, (fields, skipped, left_digest, right_digest) in zip(paths, changes, strict=True):
             old_file = old_files.get(path)
@@ -293,6 +298,8 @@ def diff_manifests(
                 status = "removed"
             elif fields:
                 status = "changed"
+            elif skipped:
+                status = "unverified"
             elif effective_include_unchanged:
                 status = "unchanged"
             else:
@@ -306,6 +313,7 @@ def diff_manifests(
                     old_digest=left_digest,
                     new_digest=right_digest,
                     changed_fields=fields,
+                    skipped=skipped,
                 )
             )
 
@@ -325,6 +333,7 @@ def diff_manifests(
             added_count=len(added_entries),
             removed_count=len(removed_entries),
             changed_count=len(changed_entries),
+            unverified_count=len(unverified_entries),
             unchanged_count=len(unchanged_entries),
             overlap_ratio_old=(len(common_names) / len(old_names)) if old_names else 1.0,
             overlap_ratio_new=(len(common_names) / len(new_names)) if new_names else 1.0,
@@ -335,15 +344,18 @@ def diff_manifests(
             added=tuple(added_entries),
             removed=tuple(removed_entries),
             changed=tuple(changed_entries),
+            unverified=tuple(unverified_entries),
             unchanged=tuple(unchanged_entries),
             moved=tuple(moved_entries),
         )
 
 
-def _normalize_target_files(target_files: Iterable[str] | None) -> dict[str, str]:
+def _normalize_target_files(target_files: str | Iterable[str] | None) -> dict[str, str]:
     if target_files is None:
         return {}
     normalized: dict[str, str] = {}
+    if isinstance(target_files, str):
+        target_files = (target_files,)
     for path in target_files:
         if not isinstance(path, str):
             continue
@@ -363,6 +375,8 @@ def _collect_filtered_files(
 ) -> dict[str, File]:
     """只遍历一次匹配路径的文件，未标记项按调用者选择参与比较."""
     allowed = {flags} if isinstance(flags, str) else set(flags or ())
+    if flags is not None and not allowed:
+        return {}
     return {
         item.name: item
         for item in manifest.filter_files(pattern=pattern)
@@ -417,6 +431,7 @@ def _build_manifest_entry(
     new_file: File | None,
     old_digest: str | None,
     new_digest: str | None,
+    skipped: bool,
     changed_fields: Sequence[str] = (),
 ) -> ManifestDiffEntry:
     """将一次原生比较返回的摘要和变化字段附到文件元数据上."""
@@ -432,6 +447,7 @@ def _build_manifest_entry(
         old_chunk_digest=old_digest,
         new_chunk_digest=new_digest,
         changed_fields=tuple(changed_fields),
+        chunk_compare_skip_reason="hash_type_mismatch" if skipped else None,
     )
 
 

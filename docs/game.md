@@ -22,7 +22,18 @@ print(pair.version.with_display_mode(VersionDisplayMode.LCU))
 
 只需要 LCU 地址时，调用 `resolver.get_lcu_manifest("EUW")`。此时还没有读取精确版本，返回的 `ManifestRef.version` 为空。`resolver.list_game_candidates("EUW")` 可以查看 Sieve 当前发布窗口内的候选。
 
-配对后直接调用 `pair.lcu.open()` 或 `pair.game.open()`。每次打开都会创建一份清单，无需重新查询区域或配对。要让多次读取共享分片缓存，可以在同一个 `with` 中打开多个文件。
+如果配对后还要读取 LCU，使用以下入口可省掉第二次 LCU 清单下载。
+
+```python
+with resolver.open_pair_with_lcu("EUW", cache_bytes=64 << 20) as (pair, lcu):
+    print(pair.version, lcu.manifest_id)
+    with lcu.open("LeagueClient.exe") as source:
+        print(source.size)
+```
+
+`open_pair_with_lcu` 使用与 `resolve_manifest_pair` 相同的匹配和显示参数，其他选项（如 `range_source`、`expected_id`）交给本次 LCU 引用的 `open`。版本从本次清单读取，不使用按 URL 保存的版本缓存。上下文持有清单及其分片缓存，配对失败或退出时关闭。GAME 仍可用 `pair.game.open()` 独立打开。
+
+常规配对后直接调用 `pair.lcu.open()` 或 `pair.game.open()`。每次打开都会创建一份清单，无需重新查询区域或配对。要让多次读取共享分片缓存，可以在同一个 `with` 中打开多个文件。
 
 ```python
 with pair.game.open(cache_bytes=64 << 20) as manifest:

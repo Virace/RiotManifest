@@ -21,6 +21,9 @@ _Ranges = Iterable[tuple[int, int]]
 class FileSource(io.RawIOBase):
     """只读文件或借用窗口。精确区间读取独立于普通流游标."""
 
+    # 仅承诺并发调用 read_at 和访问 version、size，不包括普通流游标操作。
+    concurrent_reads = True
+
     def __init__(
         self,
         reader: Reader,

@@ -66,8 +66,8 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--target-wad",
         action="append",
-        default=[],
-        help="显式指定目标 WAD，可重复传参；不传则自动使用 manifest diff 的增删改结果。",
+        default=None,
+        help="显式指定目标 WAD，可重复传参；不传则自动使用 manifest diff 的增删改和未核实结果。",
     )
     parser.add_argument(
         "--include-unchanged",
@@ -146,8 +146,6 @@ def _parse_flags(raw_flags: str) -> str | tuple[str, ...] | None:
     if not cleaned:
         return None
     parts = tuple(item.strip() for item in cleaned.split(",") if item.strip())
-    if not parts:
-        return None
     if len(parts) == 1:
         return parts[0]
     return parts
@@ -156,7 +154,7 @@ def _parse_flags(raw_flags: str) -> str | tuple[str, ...] | None:
 def _normalize_target_paths(paths: Iterable[str]) -> tuple[str, ...]:
     """对路径做去重与大小写无关归一化."""
     deduplicated: dict[str, str] = {}
-    for path in paths:
+    for path in (paths,) if isinstance(paths, str) else paths:
         cleaned = path.strip().replace("\\", "/")
         if not cleaned:
             continue
@@ -166,17 +164,17 @@ def _normalize_target_paths(paths: Iterable[str]) -> tuple[str, ...]:
 
 def _collect_target_wads(
     manifest_report: ManifestDiffReport,
-    explicit_targets: Iterable[str],
+    explicit_targets: Iterable[str] | None,
 ) -> tuple[str, ...]:
     """收集本次 WAD 头对比目标路径."""
-    normalized_explicit_targets = _normalize_target_paths(explicit_targets)
-    if normalized_explicit_targets:
-        return normalized_explicit_targets
+    if explicit_targets is not None:
+        return _normalize_target_paths(explicit_targets)
 
     auto_targets = _normalize_target_paths(
         _iter_paths(
             entries=(
                 *manifest_report.changed,
+                *manifest_report.unverified,
                 *manifest_report.added,
                 *manifest_report.removed,
             ),
@@ -202,7 +200,7 @@ def _execute_full_diff(
     new_manifest: str,
     flags: str | tuple[str, ...] | None,
     pattern: str,
-    explicit_targets: Iterable[str],
+    explicit_targets: Iterable[str] | None,
     include_unchanged: bool,
     max_skin_id: int,
     bin_data_source_mode: str,
@@ -214,7 +212,10 @@ def _execute_full_diff(
 ) -> DiffRunResult:
     """执行完整 diff 与 BIN 回填流程."""
     total_start = perf_counter()
-    explicit_targets = _normalize_target_paths(explicit_targets)
+    if explicit_targets is not None:
+        explicit_targets = _normalize_target_paths(explicit_targets)
+        if not explicit_targets:
+            raise ValueError("显式目标 WAD 不能为空")
 
     stage_start = perf_counter()
     with (
@@ -226,7 +227,7 @@ def _execute_full_diff(
             new,
             flags=flags,
             pattern=pattern,
-            target_files=explicit_targets or None,
+            target_files=explicit_targets,
             include_unchanged=include_unchanged,
             detect_moves=False,
             hash_type_mismatch_mode=hash_type_mismatch_mode,

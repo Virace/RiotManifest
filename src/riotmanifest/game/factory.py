@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import plistlib
 import re
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 from xml.parsers.expat import ExpatError
@@ -554,6 +556,27 @@ class LeagueManifestResolver:
             self.load_game_data([record.canonical_region])
         return list(self._game_data[record.canonical_region])
 
+    @contextmanager
+    def open_pair_with_lcu(
+        self,
+        region: str = "EUW",
+        *,
+        match_mode: VersionMatchMode = VersionMatchMode.IGNORE_REVISION,
+        version_display_mode: VersionDisplayMode = VersionDisplayMode.IGNORE_REVISION,
+        **lcu_options: Any,
+    ) -> Iterator[tuple[ResolvedManifestPair, Manifest]]:
+        """配对并借用解析版本时打开的 LCU，退出时关闭。GAME 仍由调用方按需打开.
+
+        lcu_options 直接传给当前 LCU 引用的 open，包括 range_source 和 expected_id。
+        版本取自本次打开的清单，不读写按 URL 保存的版本缓存。
+        """
+        match_mode = VersionMatchMode(match_mode)
+        version_display_mode = VersionDisplayMode(version_display_mode)
+        ref = self.get_lcu_manifest(region)
+        with ref.open(**lcu_options) as lcu:
+            version = self._lcu_version_resolver._resolve_from_manifest(lcu)
+            yield self._match_pair(region, ref, version, match_mode, version_display_mode), lcu
+
     def resolve_manifest_pair(
         self,
         region: str = "EUW",
@@ -582,18 +605,20 @@ class LeagueManifestResolver:
         if isinstance(version_display_mode, str):
             version_display_mode = VersionDisplayMode(version_display_mode)
 
-        record = self._resolve_region_record(region)
-        resolved_region = record.canonical_region
-        lcu_manifest = self.get_lcu_manifest(region)
-        lcu_version = self._lcu_version_resolver.resolve(lcu_manifest.url)
-        lcu_manifest = ManifestRef(
-            artifact_group=lcu_manifest.artifact_group,
-            region=lcu_manifest.region,
-            source=lcu_manifest.source,
-            url=lcu_manifest.url,
-            manifest_id=lcu_manifest.manifest_id,
-            version=lcu_version,
-        )
+        ref = self.get_lcu_manifest(region)
+        version = self._lcu_version_resolver.resolve(ref.url)
+        return self._match_pair(region, ref, version, match_mode, version_display_mode)
+
+    def _match_pair(
+        self,
+        region: str,
+        ref: ManifestRef,
+        lcu_version: VersionInfo,
+        match_mode: VersionMatchMode,
+        version_display_mode: VersionDisplayMode,
+    ) -> ResolvedManifestPair:
+        resolved_region = ref.region
+        lcu_manifest = replace(ref, version=lcu_version)
 
         candidates = self.list_game_candidates(region)
         exact_matches = [

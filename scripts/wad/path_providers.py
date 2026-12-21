@@ -165,7 +165,7 @@ def _normalize_string_sequence(values: Iterable[str]) -> tuple[str, ...]:
     """整理相对路径，同时保留首个有效候选的位置."""
     normalized: list[str] = []
     seen: set[str] = set()
-    for value in values:
+    for value in (values,) if isinstance(values, str) else values:
         if not isinstance(value, str):
             continue
         cleaned = value.strip().replace("\\", "/").lower()

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from os import PathLike
 from pathlib import Path
 from typing import Any, Literal
@@ -17,7 +17,7 @@ from riotmanifest.diff import ManifestDiffReport
 
 from .extract import ExtractionFailure, open_wad
 
-WADDiffStatus = Literal["added", "removed", "changed", "unchanged", "error"]
+WADDiffStatus = Literal["added", "removed", "changed", "unverified", "unchanged", "error"]
 ManifestReportRenderMode = Literal["full", "summary", "none"]
 
 
@@ -38,6 +38,10 @@ class WADFileDiffEntry:
     missing_focused_paths: tuple[str, ...]
     warning: str | None = None
     failures: tuple[ExtractionFailure, ...] = ()
+    manifest_status: str | None = None
+    chunk_compare_skip_reason: str | None = None
+    focused_paths: tuple[str, ...] | None = None
+    compared_groups: int = 0
 
 
 @dataclass(frozen=True)
@@ -51,6 +55,7 @@ class WADHeaderDiffSummary:
     removed_count: int
     error_count: int
     warnings: tuple[str, ...]
+    unverified_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -73,11 +78,17 @@ class WADHeaderDiffReport:
     def manifest_dict(self, *, collapse_equal_pairs: bool = False) -> dict[str, Any]:
         """仅在导出组合报告时按完整文件名附加目录组，保留原始文件报告."""
         payload = self.manifest_report.to_dict(collapse_equal_pairs=collapse_equal_pairs)
-        sections = {item.wad_path: item.section_diffs for item in self.files}
-        for group in ("changed", "unchanged", "added", "removed"):
+        files = {item.wad_path: item for item in self.files}
+        for group in ("changed", "unverified", "unchanged", "added", "removed"):
             for entry in payload[group]:
-                rows = sections.get(entry["path"])
-                entry["section_diffs"] = tuple(asdict(row) for row in rows) if rows is not None else None
+                item = files.get(entry["path"])
+                entry["section_diffs"] = None
+                if item is not None:
+                    entry["section_diffs"] = tuple(asdict(row) for row in item.section_diffs)
+                    entry["focused_paths"] = item.focused_paths
+                    entry["compared_groups"] = item.compared_groups
+                    entry["missing_focused_paths"] = item.missing_focused_paths
+                    entry["failures"] = tuple(asdict(error) for error in item.failures)
         return payload
 
     def to_dict(
@@ -199,32 +210,52 @@ def diff_wad_headers(
         hash_type_mismatch_mode=hash_type_mismatch_mode,
     )
     if inner_paths is not None and not isinstance(inner_paths, Mapping):
-        inner_paths = tuple(inner_paths)
+        inner_paths = tuple(_normalize_paths(inner_paths))
 
     files = []
-    entries = (*report.added, *report.removed, *report.changed, *report.unchanged)
+    entries = (*report.added, *report.removed, *report.changed, *report.unverified, *report.unchanged)
     for entry in sorted(entries, key=lambda row: row.path):
         path = entry.path
-        if entry.status in ("added", "removed"):
-            files.append(WADFileDiffEntry(path, entry.status, (), (), warning="仅一侧存在该 WAD，无法双向比较。"))
-            continue
         if entry.status == "unchanged" and not include_unchanged:
+            continue
+        focus = _select_focus_inner_paths(path, inner_paths)
+        evidence = WADFileDiffEntry(
+            path,
+            entry.status,
+            (),
+            (),
+            manifest_status=entry.status,
+            chunk_compare_skip_reason=entry.chunk_compare_skip_reason,
+            focused_paths=focus,
+        )
+        if entry.status in ("added", "removed"):
+            files.append(replace(evidence, warning="仅一侧存在该 WAD，无法双向比较。"))
+            continue
+        if focus == ():
+            files.append(evidence)
             continue
         try:
             old = _snapshot(old_manifest, path)
             new = _snapshot(new_manifest, path)
         except ManifestError as error:
             failure = ExtractionFailure.from_error(path, None, error)
-            files.append(WADFileDiffEntry(path, "error", (), (), f"读取 WAD 头失败（{error.code}）", (failure,)))
+            files.append(replace(evidence, status="error", warning=f"读取 WAD 头失败（{error.code}）", failures=(failure,)))
             continue
-        diff = old.diff(new, paths=_select_focus_inner_paths(path, inner_paths))
+        diff = old.diff(new, paths=focus)
         sections = tuple(
             WADSectionDiffEntry(row.path_hash, row.status, row.old_sections, row.new_sections)
             for row in diff.entries
             if include_unchanged or row.status != "unchanged"
         )
-        changed = entry.status == "changed" or any(row.status != "unchanged" for row in sections)
-        files.append(WADFileDiffEntry(path, "changed" if changed else "unchanged", sections, diff.missing_paths))
+        files.append(
+            replace(
+                evidence,
+                status="changed" if any(row.status != "unchanged" for row in sections) else entry.status,
+                section_diffs=sections,
+                missing_focused_paths=diff.missing_paths,
+                compared_groups=len(diff.entries),
+            )
+        )
 
     counts = Counter(item.status for item in files)
     summary = WADHeaderDiffSummary(
@@ -235,6 +266,7 @@ def diff_wad_headers(
         counts["removed"],
         counts["error"],
         report.summary.warnings,
+        unverified_count=counts["unverified"],
     )
     return WADHeaderDiffReport(summary, tuple(files), report, old_manifest.manifest_id, new_manifest.manifest_id)
 
@@ -242,10 +274,10 @@ def diff_wad_headers(
 def _select_focus_inner_paths(
     wad_path: str,
     inner_paths: Mapping[str, Iterable[str]] | Iterable[str] | None,
-) -> tuple[str, ...]:
+) -> tuple[str, ...] | None:
     """取当前 WAD 的聚焦路径，支持统一列表及按 WAD 分组输入."""
     if inner_paths is None:
-        return tuple()
+        return None
     if isinstance(inner_paths, Mapping):
         lowered_target = wad_path.lower()
         for mapping_key, values in inner_paths.items():
@@ -262,7 +294,7 @@ def _normalize_paths(paths: Iterable[str]) -> list[str]:
     """按大小写无关的路径去重，保留首个请求的原始拼写."""
     normalized: list[str] = []
     seen: set[str] = set()
-    for path in paths:
+    for path in (paths,) if isinstance(paths, str) else paths:
         if not isinstance(path, str):
             continue
         cleaned = path.strip()

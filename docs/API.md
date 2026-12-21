@@ -51,6 +51,7 @@ Manifest(
 
 | 调用 | 返回值与副作用 |
 | --- | --- |
+| `concurrent_reads` | 文件源和借用窗口均为 `True`，可并发调用独立的 `read_at` 和访问 `version`、`size`。普通游标操作需串行 |
 | `read_at(offset, length)`、`await aread_at(offset, length)` | 精确 `bytes`，不改变游标 |
 | `read_many(ranges)`、`await aread_many(ranges)` | 输入顺序的 `list[bytes]`，保留重叠和重复请求 |
 | `await prefetch(ranges)` | 低优先级填充共享缓存，返回 `None` |
@@ -111,7 +112,7 @@ results = await sync_many([target], mode=SyncMode.VERIFY_ONLY)
 
 `ManifestRef.open(*, expected_id=None, **manifest_options) -> Manifest` 直接打开引用中的路径或 URL，沿用引用的清单 ID。调用方负责关闭返回的清单，见[按区域发现清单](game.md#按区域发现清单)。
 
-`diff_manifests` 的结果只包含文件差异，不持有打开的清单。要读取 WAD 条目或回填 BIN 路径，参见[调用方示例](extractor.md)。
+`diff_manifests` 支持 `target_files=None` 不限路径、空集合不选和单字符串单项。跨算法跳过比较的文件可通过 `chunk_compare_skip_reason` 识别，默认保留 `unverified` 分组。结果只包含文件差异，不持有打开的清单。同次配对和读取 LCU 见 [open_pair_with_lcu](game.md#按区域发现清单)。要读取 WAD 条目或回填 BIN 路径，参见[调用方示例](extractor.md)。
 
 ## 错误
 

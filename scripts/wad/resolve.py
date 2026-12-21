@@ -240,14 +240,15 @@ def _normalize_section_statuses(
     default_statuses: set[ManifestDiffStatus] = {"added", "removed", "changed"}
     if statuses is None:
         return default_statuses
-    normalized = {status for status in statuses if status in allowed}
-    return normalized or default_statuses
+    if isinstance(statuses, str):
+        statuses = (statuses,)
+    return {status for status in statuses if status in allowed}
 
 
 def _normalize_paths(paths: Iterable[str]) -> tuple[str, ...]:
     """路径去重与标准化（反斜杠转正斜杠）."""
     deduplicated: dict[str, str] = {}
-    for path in paths:
+    for path in (paths,) if isinstance(paths, str) else paths:
         if not isinstance(path, str):
             continue
         cleaned = path.strip().replace("\\", "/")

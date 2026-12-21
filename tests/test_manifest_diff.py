@@ -61,6 +61,11 @@ def test_diff_manifests_supports_flags_and_targets():
         flags={"DATA/lang.zh.bin": ["zh_CN"], "DATA/lang.en.bin": ["en_US"]},
     )
 
+    assert diff_manifests(old_manifest, new_manifest, target_files=[], flags="zh_CN").summary.total_old == 0
+    assert diff_manifests(old_manifest, new_manifest, flags=[]).summary.total_new == 0
+    single = diff_manifests(old_manifest, new_manifest, target_files="DATA/common.bin")
+    assert [item.path for item in single.unchanged] == ["DATA/common.bin"]
+
     zh_report = diff_manifests(old_manifest, new_manifest, flags="zh_CN")
     assert {item.path for item in zh_report.changed} == {"DATA/lang.zh.bin"}
     assert not zh_report.added
@@ -199,7 +204,10 @@ def test_diff_manifests_handles_hash_type_mismatch_modes():
 
     loose_report = diff_manifests(old_manifest, new_manifest, hash_type_mismatch_mode="loose", include_unchanged=True)
     assert loose_report.summary.changed_count == 0
-    assert loose_report.summary.unchanged_count == 1
+    assert loose_report.summary.unchanged_count == 0
+    assert loose_report.summary.unverified_count == 1
+    assert loose_report.unverified[0].chunk_compare_skip_reason == "hash_type_mismatch"
+    assert diff_manifests(old_manifest, new_manifest).unverified[0].path == "DATA/mismatch.bin"
     assert any("hash_type_mismatch_mode='strict'" in warning for warning in loose_report.summary.warnings)
 
     strict_report = diff_manifests(old_manifest, new_manifest, hash_type_mismatch_mode="strict")
