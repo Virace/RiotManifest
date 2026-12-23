@@ -51,6 +51,14 @@ uv run --isolated --no-project --python 3.12 --with "${wheel}[edge]" python -I .
 
 检查版本、ABI 标签、原生模块、类型声明、许可证和第三方声明、依赖隔离及截断清单的错误字段。CI 在独立环境安装 wheel 后运行 pytest。发布工作流另行校验标签与 main 的关系，并为 Windows、Linux 和 macOS 构建 wheel。开发快照不能触发正式发布。
 
+### Apple Silicon 构建与重试
+
+[macOS ARM64 工作流](../.github/workflows/macos-arm.yml)先请求 GitHub 机器。手动运行主工作流时，`arm_queue_minutes` 可设为 1 至 60，默认 5。只有首次排队超时、确认取消且从未分配机器时，才请求一次 Codemagic M2。两处执行同一份[构建脚本](../.github/scripts/arm_build.sh)。GitHub 核对提交、SHA-256、文件集合和 ARM64 架构后再归集。已开始的编译、测试或校验失败会停止发布。
+
+启用时，默认分支须包含调度工作流。在 GitHub 设置环境 `macos-arm-retry` 的等待时间为 120 分钟。使用 M2 时，在 Codemagic 个人账户关联本仓的 [codemagic.yaml](../codemagic.yaml)，在 GitHub Actions 配置变量 `CODEMAGIC_APP_ID` 和密钥 `CODEMAGIC_API_TOKEN`。缺少令牌、免费分钟耗尽或 M2 排队 30 分钟仍未启动时，回到 GitHub，每隔至少两小时重试，最多三次。未配置等待时间时脚本拒绝提前重试。Codemagic 只负责编译和验证，上传权限仍在 GitHub。
+
+手动发布时，工作流所在提交可以晚于标签。Mac 构建机检出主任务核实的标签提交，用 CPython 3.12 隔离安装并运行 `check_wheel.py`。Intel 仍由原矩阵构建。五个 wheel 与源码包齐全后才上传。
+
 ## 双库离线验证
 
 仅联调时需要两份安装包。先各自在本仓构建对应平台的 wheel，下面接续上面的 PowerShell 变量。显式设置测试辅助模块和脚本路径，不把任一仓库的 `src` 放到搜索路径上。
