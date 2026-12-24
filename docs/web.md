@@ -95,7 +95,9 @@ try {
 
 ### 共享区间的有限重试
 
-默认单次读取。只传顶层 `attempts` 时沿用旧行为，按 `retryable` 立即重试，可能重试 404 等确定性错误。要按故障类型退避，在 `Manifest.open` 或 `ManifestWorker.open` 时传入 `retry` 对象。与顶层 `attempts` 同时指定会报 `invalid_option`。
+从 Web 3.1.0 起，`Manifest.open` 和 `ManifestWorker.open` 支持用 `retry` 按故障类型退避。需要锁定首个支持此选项的版本时，执行 `npm install --save-exact riotmanifest@3.1.0`。
+
+默认单次读取。只传顶层 `attempts` 时沿用旧行为，按 `retryable` 立即重试，可能重试 404 等确定性错误。同时指定 `retry` 和顶层 `attempts` 会报 `invalid_option`。
 
 ```js
 // raw 为应用已取得的清单，bundlesUrl 为 Bundle 目录。signal 对应本次逻辑读取。
