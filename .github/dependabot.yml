@@ -57,6 +57,9 @@ updates:
       prefix: "chore"
       include: "scope"
     groups:
+      # 两者需要兼容的 digest 版本，跨版本升级时一起构建验证。
+      hmac-and-sha2:
+        patterns: ["hmac", "sha2"]
       rust-dependencies:
         patterns: ["*"]
         update-types: ["minor", "patch"]
