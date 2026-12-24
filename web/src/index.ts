@@ -9,6 +9,7 @@ export type { Decoder, Zstd } from "./codec.js";
 export type { Chunk, FileInfo, Part, ReadPlan, Span, Transfer, WasmSource } from "./core.js";
 export type { Context, Diagnostic, FailureContext, Listeners, Progress } from "./events.js";
 export type { ReadOptions, ReaderOptions, Stats } from "./reader.js";
+export type { RetryCode, RetryOptions } from "./retry.js";
 export type { BundleRequest, BundleSource, FetchOptions } from "./source.js";
 
 declare const __RMAN_BUILD__: { version: string; wasmSha256: string; profile: string };

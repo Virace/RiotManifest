@@ -19,6 +19,9 @@ export interface Context {
 export interface FailureContext extends Context {
   expected?: bigint;
   actual?: bigint;
+  outOfBounds?: boolean;
+  retryAfterMs?: number;
+  retryStop?: "excluded" | "attempts" | "budget";
   wasmFrames?: readonly string[];
 }
 
@@ -62,6 +65,8 @@ export interface Diagnostic extends FailureContext {
   event: string;
   code?: string;
   elapsedMs?: number;
+  delayMs?: number;
+  remainingMs?: number;
   bytes?: bigint;
 }
 
@@ -114,6 +119,13 @@ export function operationId(given?: string): string {
     throw new ManifestError("invalid_operation_id", "read");
   }
   return given ?? "rman-" + (++sequence);
+}
+
+export function integerOption(value: number, min: number, max = 0x7fff_ffff): number {
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new ManifestError("invalid_option", "open");
+  }
+  return value;
 }
 
 export function checkSize(actual: number, expected: number): void {
