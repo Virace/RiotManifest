@@ -7,11 +7,11 @@
 [![GitHub Release](https://img.shields.io/github/v/release/Virace/RiotManifest?logo=github)](https://github.com/Virace/RiotManifest/releases)
 RiotManifest 用于查询 Riot 的 RMAN 2.0 / 2.1 清单。可以按偏移读一个 WAD 的几字节，也可以按清单下载、验证和增量更新客户端。Python 和浏览器共用 Rust 索引及区间规划。WAD、BIN 和音频容器的解析由 [league-tools](https://pypi.org/project/league-tools/) 负责。
 
-**Python 3.0.0 与 2.x 接口不兼容。** 升级前请阅读[发布说明](docs/release-3.0.0.md)和[迁移指南](#从-2x-迁移)。
+**Python 3.0 与 2.x 接口不兼容。** 升级前请阅读[3.0.0 发布说明](docs/release-3.0.0.md)和[迁移指南](#从-2x-迁移)。
 
 ## 从清单读取文件
 
-使用 CPython 3.10 或更高版本，执行 `python -m pip install "riotmanifest==3.0.0"`。需要节点优选时安装 `riotmanifest[edge]==3.0.0`。使用兼容 wheel 无需本机编译。从源码构建需安装 Rust stable、平台 C/C++ 编译工具和 uv，在仓库根目录执行 `uv sync --locked`。
+使用 CPython 3.10 或更高版本，执行 `python -m pip install "riotmanifest==3.0.1"`。需要节点优选时安装 `riotmanifest[edge]==3.0.1`。使用兼容 wheel 无需本机编译。从源码构建需安装 Rust stable、平台 C/C++ 编译工具和 uv，在仓库根目录执行 `uv sync --locked`。
 
 ```python
 from riotmanifest import Manifest
