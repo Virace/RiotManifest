@@ -63,6 +63,8 @@ uv run --isolated --no-project --python 3.12 --with "${wheel}[edge]" python -I .
 
 [macOS ARM64 工作流](../.github/workflows/macos-arm.yml)先请求 GitHub 机器。手动运行主工作流时，`arm_queue_minutes` 可设为 1 至 60，默认 5。只有首次排队超时、确认取消且从未分配机器时，才请求一次 Codemagic M2。两处执行同一份[构建脚本](../.github/scripts/arm_build.sh)。GitHub 核对提交、SHA-256、文件集合和 ARM64 架构后再归集。已开始的编译、测试或校验失败会停止发布。
 
+从 Codemagic 取回的 `macos-arm-release.zip` 先按运行尝试编号保存到 GitHub Actions 的 `codemagic-raw-<编号>`，后续核验失败也可下载排查。该归档未经验证，不参与 PyPI 发布。使用附注标签发布时，Codemagic 有时返回标签对象 ID。此时还要核对远端同名标签的对象 ID 和它最终指向的工作流提交。归档中的 `source-commit.txt` 仍须匹配实际发行提交。
+
 启用时，默认分支须包含调度工作流。在 GitHub 设置环境 `macos-arm-retry` 的等待时间为 120 分钟。使用 M2 时，在 Codemagic 个人账户关联本仓的 [codemagic.yaml](../codemagic.yaml)，在 GitHub Actions 配置变量 `CODEMAGIC_APP_ID` 和密钥 `CODEMAGIC_API_TOKEN`。缺少令牌、免费分钟耗尽或 M2 排队 30 分钟仍未启动时，回到 GitHub，每隔至少两小时重试，最多三次。未配置等待时间时脚本拒绝提前重试。Codemagic 只负责编译和验证，上传权限仍在 GitHub。
 
 手动发布时，工作流所在提交可以晚于标签。Mac 构建机检出主任务核实的标签提交，用 CPython 3.12 隔离安装并运行 `check_wheel.py`。Intel 仍由原矩阵构建。五个 wheel 与源码包齐全后才上传。

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
+import subprocess
 import time
 from pathlib import Path
 from urllib.error import HTTPError
@@ -12,6 +14,8 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 WORKFLOW = "macos-arm-release"
+ARCHIVE = Path(WORKFLOW + ".zip")
+METADATA = Path(WORKFLOW + ".json")
 MAX_BYTES = 128 * 1024 * 1024
 
 
@@ -79,7 +83,7 @@ def start(app: str) -> str | None:
 
 
 def wait(app: str, build_id: str) -> dict | None:
-    """只接收本次创建且提交与机型相符的成功构建."""
+    """确认构建来源和完成状态，提交与机型在原包留档后核对."""
     path = f"builds/{build_id}"
     started = time.monotonic()
     last_status = None
@@ -106,8 +110,6 @@ def wait(app: str, build_id: str) -> dict | None:
             print(f"Codemagic status: {status}", flush=True)
             last_status = status
         if status == "finished":
-            if (build.get("commit") or {}).get("hash") != os.environ["GITHUB_SHA"] or build["instance_type"] != "mac_mini_m2":
-                raise RuntimeError("Unexpected Codemagic revision or machine")
             return build
         if status in {"failed", "timeout", "skipped", "canceled"}:
             raise RuntimeError(f"Codemagic build {build_id} ended with {status}")
@@ -131,9 +133,9 @@ def wait(app: str, build_id: str) -> dict | None:
         time.sleep(12)
 
 
-def download(build: dict) -> bytes:
-    """通过短期地址下载单一归档，下载时不携带令牌."""
-    archives = [a for a in build["artifacts"] if a["name"] == WORKFLOW + ".zip"]
+def download(build: dict) -> None:
+    """保存有大小限制的原包，只把核验需要的元数据留在本机."""
+    archives = [a for a in build["artifacts"] if a["name"] == ARCHIVE.name]
     if len(archives) != 1 or not 0 < archives[0]["size_in_bytes"] <= MAX_BYTES:
         raise RuntimeError("Expected one Codemagic release archive")
     artifact = archives[0]
@@ -146,13 +148,53 @@ def download(build: dict) -> bytes:
             data = response.read(MAX_BYTES + 1)
     except OSError:
         raise RuntimeError("Codemagic archive download failed") from None
-    if len(data) != artifact["size_in_bytes"]:
+    if len(data) > MAX_BYTES:
+        raise RuntimeError("Codemagic archive exceeds size limit")
+    ARCHIVE.write_bytes(data)
+    commit = build.get("commit")
+    metadata = {
+        "revision": commit.get("hash") if isinstance(commit, dict) else None,
+        "instance_type": build.get("instance_type"),
+        "size_in_bytes": artifact["size_in_bytes"],
+    }
+    METADATA.write_text(json.dumps(metadata), encoding="utf-8")
+
+
+def verify_revision(revision: str | None) -> None:
+    """允许当前工作流的提交，或由远端同名标签指向该提交的附注标签对象."""
+    expected = os.environ["GITHUB_SHA"]
+    if revision == expected:
+        return
+    ref = os.environ["GITHUB_REF"]
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision) or not ref.startswith("refs/tags/"):
+        raise RuntimeError(f"Codemagic revision does not match workflow commit {expected}")
+
+    # 浅检出可能只保留提交。一次查询同一个远端标签的对象和最终提交。
+    peeled = ref + "^{}"
+    output = subprocess.check_output(["git", "ls-remote", "--tags", "--exit-code", "origin", ref, peeled], text=True, timeout=30)
+    refs = {name: sha for sha, name in (line.split("\t") for line in output.splitlines())}
+    if refs.get(ref) != revision or refs.get(peeled) != expected:
+        raise RuntimeError(f"Codemagic revision {revision} does not match {ref} at {expected}")
+    print(f"Verified annotated tag {ref}: {revision} -> {expected}")
+
+
+def verify() -> None:
+    """原包留档后，分别检查机型、工作流版本和下载长度."""
+    metadata = json.loads(METADATA.read_text(encoding="utf-8"))
+    if metadata["instance_type"] != "mac_mini_m2":
+        raise RuntimeError("Unexpected Codemagic machine, expected mac_mini_m2")
+    verify_revision(metadata["revision"])
+    if ARCHIVE.stat().st_size != metadata["size_in_bytes"]:
         raise RuntimeError("Incomplete Codemagic archive")
-    return data
 
 
 def main() -> None:
-    """额度不足保留 GitHub 重试，其他错误保留失败信息."""
+    """分别执行构建取包和留档后的核验，额度不足时保留 GitHub 重试."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("fetch", "verify"))
+    if parser.parse_args().action == "verify":
+        verify()
+        return
     if not os.environ.get("CODEMAGIC_API_TOKEN"):
         print("::warning::No Codemagic token. Keeping GitHub retries.")
         return
@@ -164,7 +206,7 @@ def main() -> None:
         return
     build = wait(app, build_id)
     if build is not None:
-        Path("macos-arm-release.zip").write_bytes(download(build))
+        download(build)
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
             print("received=true", file=stream)
 
