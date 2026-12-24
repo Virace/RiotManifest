@@ -5,6 +5,10 @@ on:
     types: [published]
   workflow_dispatch:
     inputs:
+      arm_queue_minutes:
+        description: "Minutes to wait for a GitHub ARM64 runner (1–60)"
+        type: string
+        default: "5"
       tag_name:
         description: "Release tag to publish, for example v3.0.0"
         required: true
@@ -67,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15-intel, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -105,10 +109,23 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
+  apple-silicon:
+    needs: [validate-release-source, verify, wheels]
+    permissions:
+      actions: write
+      contents: read
+    uses: ./.github/workflows/macos-arm.yml
+    with:
+      source_sha: ${{ needs.validate-release-source.outputs.sha }}
+      version: ${{ needs.validate-release-source.outputs.version }}
+      queue_minutes: ${{ inputs.arm_queue_minutes || '5' }}
+    secrets:
+      CODEMAGIC_API_TOKEN: ${{ secrets.CODEMAGIC_API_TOKEN }}
+
   pypi-publish:
     name: Publish to PyPI (Trusted Publishing)
     runs-on: ubuntu-latest
-    needs: [validate-release-source, verify, wheels]
+    needs: [validate-release-source, verify, wheels, apple-silicon]
     permissions:
       id-token: write
     environment:
@@ -120,6 +137,19 @@ jobs:
           pattern: release-*
           merge-multiple: true
           path: dist/
+
+      - name: Check five platforms and the source distribution
+        env:
+          VERSION: ${{ needs.validate-release-source.outputs.version }}
+        run: |
+          shopt -s nullglob
+          prefix="dist/riotmanifest-$VERSION"
+          files=(dist/*)
+          [[ ${#files[@]} == 6 && -f "$prefix.tar.gz" ]]
+          for tag in 'win_amd64' 'manylinux*x86_64' 'manylinux*aarch64' 'macosx_*_x86_64' 'macosx_*_arm64'; do
+            matches=("$prefix"-cp310-abi3-$tag.whl)
+            [[ ${#matches[@]} == 1 ]]
+          done
 
       - name: Publish release distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1

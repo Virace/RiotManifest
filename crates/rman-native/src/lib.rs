@@ -3,7 +3,7 @@
 pub mod batch;
 pub mod diff;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rman_core::{Chunk, Code, Diagnostic, Error, Header, Manifest, Result, Stage, check_size};
 use sha2::{Digest, Sha256, Sha512};
 use std::{fs::File, io::Read, path::Path, time::Instant};

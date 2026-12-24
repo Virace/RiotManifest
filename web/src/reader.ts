@@ -1,9 +1,10 @@
 import { decompressInto, hash, type Zstd } from "./codec.js";
 import { transfers, type Chunk, type Core, type Part, type ReadPlan, type Span, type Transfer } from "./core.js";
 import {
-  cancellable, failure, listener, ManifestError, type Context, type Diagnostic, type diagnostics, type Listeners,
+  cancellable, failure, integerOption, listener, ManifestError, type Context, type Diagnostic, type diagnostics, type Listeners,
   type Progress,
 } from "./events.js";
+import { backoff, canRetry, retryDelay, retryPolicy, type RetryOptions } from "./retry.js";
 import { checkRead, type BundleSource } from "./source.js";
 
 export interface ReaderOptions extends Listeners {
@@ -12,7 +13,9 @@ export interface ReaderOptions extends Listeners {
   zstd?: Zstd;
   cacheBytes?: number;
   concurrency?: number;
+  /** 旧模式按 retryable 立即重试，默认只取一次。与 retry 互斥。 */
   attempts?: number;
+  retry?: RetryOptions;
   timeoutMs?: number;
 }
 
@@ -63,17 +66,11 @@ function failIfAborted(signal: AbortSignal): void {
   if (signal.aborted) throw new ManifestError("cancelled", "read");
 }
 
-function integer(value: number, min: number): number {
-  if (!Number.isSafeInteger(value) || value < min || value > 0x7fff_ffff) {
-    throw new ManifestError("invalid_option", "open");
-  }
-  return value;
-}
-
 /** 每个固定清单有自己的传输队列、在途表与按展开字节计费的 LRU。 */
 export class Reader {
   private readonly progress?: (event: Progress) => void;
-  private readonly options: Required<Omit<ReaderOptions, "source" | "diagnosticLevel" | keyof Listeners>>;
+  private readonly options: Required<Pick<ReaderOptions, "zstd" | "cacheBytes" | "concurrency" | "attempts" | "timeoutMs">>;
+  private readonly retry?: Required<RetryOptions>;
   private readonly source?: BundleSource;
   private readonly cache = new Map<string, Uint8Array>();
   private readonly inflight = new Map<string, Flight>();
@@ -92,12 +89,16 @@ export class Reader {
     private readonly manifestId: bigint, private readonly core: Core, options: ReaderOptions,
     readonly diagnostic: ReturnType<typeof diagnostics>,
   ) {
+    if (options.retry !== undefined) {
+      if (options.attempts !== undefined) throw new ManifestError("invalid_option", "open");
+      this.retry = retryPolicy(options.retry);
+    }
     this.options = {
       zstd: options.zstd ?? "auto",
-      cacheBytes: integer(options.cacheBytes ?? 16 * 1024 * 1024, 0),
-      concurrency: integer(options.concurrency ?? 6, 1),
-      attempts: integer(options.attempts ?? 1, 1),
-      timeoutMs: integer(options.timeoutMs ?? 15000, 1),
+      cacheBytes: integerOption(options.cacheBytes ?? 16 * 1024 * 1024, 0),
+      concurrency: integerOption(options.concurrency ?? 6, 1),
+      attempts: this.retry?.attempts ?? integerOption(options.attempts ?? 1, 1),
+      timeoutMs: integerOption(options.timeoutMs ?? 15000, 1),
     };
     this.source = options.source;
     this.progress = listener(options.onProgress);
@@ -263,13 +264,16 @@ export class Reader {
   }
 
   /** 即便自定义数据源忽略 AbortSignal，取消和超时也要及时释放调度名额。 */
-  private async fetch(job: Flight, attempt: number): Promise<Uint8Array> {
+  private async fetch(job: Flight, attempt: number, deadline: number): Promise<Uint8Array> {
     const { bundleId, offset, length } = job.transfer;
+    const start = performance.now();
+    const expires = Math.min(start + this.options.timeoutMs, deadline);
+    const timeout = () => new ManifestError("timeout", "fetch",
+      expires === deadline ? { retryStop: "budget" } : {}, true);
+    if (expires <= start) throw timeout();
     const controller = new AbortController();
     const cancel = () => controller.abort(new ManifestError("cancelled", "fetch"));
-    const timer = setTimeout(() => {
-      controller.abort(new ManifestError("timeout", "fetch", {}, true));
-    }, this.options.timeoutMs);
+    const timer = setTimeout(() => controller.abort(timeout()), Math.ceil(expires - start));
     const { signal } = controller;
     job.abort.signal.addEventListener("abort", cancel, { once: true });
     try {
@@ -280,6 +284,8 @@ export class Reader {
       });
       const data = await cancellable(work, signal, "fetch");
       failIfAborted(job.abort.signal);
+      // 后台标签页的定时器可能迟到，不能接受已过总时限的响应。
+      if (this.retry && performance.now() >= expires) throw timeout();
       const actual = BigInt(data.byteLength);
       this.counters.bundleBytes += actual;
       const owner = job.waiters.values().next().value;
@@ -295,13 +301,13 @@ export class Reader {
     }
   }
 
-  private async attempt(job: Flight, attempt: number): Promise<Map<bigint, Uint8Array>> {
+  private async attempt(job: Flight, attempt: number, deadline: number): Promise<Map<bigint, Uint8Array>> {
     const started = this.diagnostic?.debug ? performance.now() : 0;
     if (this.diagnostic?.debug) {
       this.emit(job, { component: "transport", stage: "fetch", event: "request", level: "debug", attempt });
     }
     failIfAborted(job.abort.signal);
-    const raw = await this.fetch(job, attempt);
+    const raw = await this.fetch(job, attempt, deadline);
     if (this.diagnostic?.debug) this.emit(job, {
       component: "transport", stage: "fetch", event: "response", level: "debug",
       attempt, bytes: BigInt(raw.length), elapsedMs: performance.now() - started,
@@ -332,27 +338,63 @@ export class Reader {
     return verified;
   }
 
+  /** 同一请求的后来者沿用原有截止时间，退避结束时再检查取消与余额。 */
+  private async retryOrStop(
+    job: Flight, attempt: number, deadline: number, error: ManifestError,
+  ): Promise<ManifestError | undefined> {
+    const event = {
+      component: "transport", stage: error.stage, event: "retry", level: "warning",
+      attempt, code: error.code, chunkId: error.chunkId,
+    } as const;
+    if (!this.retry) {
+      if (!error.retryable || attempt === this.options.attempts) return error;
+      this.emit(job, event);
+      return;
+    }
+    if (!canRetry(this.retry, error)) {
+      const { retryable, ...details } = error;
+      return new ManifestError(error.code, error.stage, { ...details, retryStop: "excluded" });
+    }
+    const remainingMs = Math.floor(deadline - performance.now());
+    if (error.retryStop === "budget" || attempt === this.options.attempts || remainingMs <= 0) {
+      error.retryStop ??= remainingMs <= 0 ? "budget" : "attempts";
+      return error;
+    }
+    const delayMs = retryDelay(this.retry.baseDelayMs, attempt, error.retryAfterMs);
+    if (delayMs >= remainingMs) {
+      error.retryStop = "budget";
+      return error;
+    }
+    this.emit(job, {
+      ...event, delayMs, remainingMs, retryAfterMs: error.retryAfterMs,
+      expected: error.expected, actual: error.actual,
+    });
+    if (delayMs < deadline - performance.now()) {
+      await backoff(delayMs, job.abort.signal);
+      if (performance.now() < deadline) return;
+    }
+    error.retryStop = "budget";
+    return error;
+  }
+
   private async run(job: Flight): Promise<void> {
+    const deadline = this.retry ? performance.now() + this.retry.budgetMs : Infinity;
     for (let attempt = 1; attempt <= this.options.attempts; ++attempt) {
       let verified: Map<bigint, Uint8Array>;
       try {
-        verified = await this.attempt(job, attempt);
+        verified = await this.attempt(job, attempt, deadline);
       } catch (cause) {
         if (job.abort.signal.aborted) return;
-        const error = failure(cause, { ...this.physical(job), attempt }, "source_error", "fetch", true);
-        if (!error.retryable || attempt === this.options.attempts) {
-          this.forget(job);
-          for (const op of job.waiters) {
-            const context = this.logical(op, job, error.chunkId);
-            this.finish(op, failure(error, context, error.code, error.stage));
-          }
-          return;
+        const fault = failure(cause, { ...this.physical(job), attempt }, "source_error", "fetch", true);
+        const error = await this.retryOrStop(job, attempt, deadline, fault);
+        if (job.abort.signal.aborted) return;
+        if (!error) continue;
+        this.forget(job);
+        for (const op of job.waiters) {
+          const context = this.logical(op, job, error.chunkId);
+          this.finish(op, failure(error, context, error.code, error.stage));
         }
-        this.emit(job, {
-          component: "transport", stage: error.stage, event: "retry", level: "warning",
-          attempt, code: error.code, chunkId: error.chunkId,
-        });
-        continue;
+        return;
       }
       if (job.abort.signal.aborted) return;
       this.forget(job);

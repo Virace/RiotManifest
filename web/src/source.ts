@@ -25,11 +25,22 @@ export function checkRead(actual: bigint, expected: bigint): void {
   }
 }
 
+function retryAfter(value: string | null): number | undefined {
+  if (!value) return;
+  if (/^\d+$/.test(value)) return Math.min(Number(value) * 1000, Number.MAX_SAFE_INTEGER);
+  // Date.parse 也接受小数等非 HTTP 日期，不能把无效秒数当成日期。
+  if (!/^[a-z]{3,9}[ ,]/i.test(value)) return;
+  const time = Date.parse(value);
+  if (Number.isFinite(time)) return Math.max(0, time - Date.now());
+}
+
 function checkHeaders(response: Response, request: BundleRequest, allowHidden: boolean) {
   if (response.status !== 206) {
     const status = response.status;
+    const retryAfterMs = retryAfter(response.headers.get("Retry-After"));
     throw new ManifestError(status === 200 ? "range_ignored" : "http_status", "fetch", {
       expected: 206n, actual: BigInt(status),
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
     }, true);
   }
   const range = response.headers.get("Content-Range");
@@ -126,7 +137,11 @@ export function localBundles(
     if (!source) throw new ManifestError("bundle_not_found", "fetch");
     const size = BigInt(source instanceof Uint8Array ? source.byteLength : source.size);
     const end = offset + length;
-    if (end > size) checkRead(offset > size ? 0n : size - offset, length);
+    if (end > size) {
+      throw new ManifestError("short_read", "fetch", {
+        expected: length, actual: offset > size ? 0n : size - offset, outOfBounds: true,
+      }, true);
+    }
     // 先用 u64 检查边界，确认落在宿主可表示的本地对象内再转为 number。
     const from = Number(offset);
     const to = Number(end);

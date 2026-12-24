@@ -1,6 +1,6 @@
 {
   "name": "riotmanifest",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Read verified Riot Manifest file ranges in the browser",
   "repository": {
     "type": "git",

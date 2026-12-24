@@ -93,6 +93,47 @@ try {
 
 清单最多展开 256 MiB，单个分片最多压缩 65 MiB、展开 64 MiB。JS 回退使用 `fzstd`，最多支持 32 MiB 的回溯距离，且不单独核对 Zstd 的可选帧校验和。有更大回溯窗口或依赖帧校验和的来源请使用具备相应能力的宿主解码器。分片始终按清单指定算法验证。SHA-512、SHA-256 和 RMAN 2.0 的 HKDF 使用 Web Crypto，需要安全上下文。RMAN 2.1 的 BLAKE3 在首次相关读取时才加载 `blake3.js`。
 
+### 共享区间的有限重试
+
+从 Web 3.1.0 起，`Manifest.open` 和 `ManifestWorker.open` 支持用 `retry` 按故障类型退避。需要锁定首个支持此选项的版本时，执行 `npm install --save-exact riotmanifest@3.1.0`。
+
+默认单次读取。只传顶层 `attempts` 时沿用旧行为，按 `retryable` 立即重试，可能重试 404 等确定性错误。同时指定 `retry` 和顶层 `attempts` 会报 `invalid_option`。
+
+```js
+// raw 为应用已取得的清单，bundlesUrl 为 Bundle 目录。signal 对应本次逻辑读取。
+const manifest = await Manifest.open(raw, {
+  expectedId, source: fetchBundles(bundlesUrl), timeoutMs: 8000,
+  retry: { attempts: 3, baseDelayMs: 250, budgetMs: 20000 },
+  onDiagnostic(event) {
+    if (event.event === "retry") {
+      const { requestId, attempt, stage, code, delayMs, remainingMs } = event;
+      console.log({ requestId, attempt, stage, code, delayMs, remainingMs });
+    }
+  },
+});
+try {
+  const file = manifest.openFile(path);
+  const bytes = await file.readAt(offset, length, { signal });
+  console.log(bytes.length);
+} finally {
+  manifest.close();
+}
+```
+
+| `retry` 字段 | 默认值 | 约束与行为 |
+| --- | --- | --- |
+| `attempts` | 3 | 含首次读取，整数 1 至 3 |
+| `baseDelayMs` | 250 | 首次退避在基数的一半至基数间随机取整，第二次加倍 |
+| `budgetMs` | 20000 | 从物理区间首次开始读取计时，包含重试和退避，排队、解压与内容校验另计 |
+| `retryOn` | 下列四类 | 用错误码数组缩小范围，例如 `["timeout", "short_read"]`。空数组不重试 |
+
+两项毫秒数须为 1 至 2,147,483,647 的整数。每次来源读取最多等待顶层 `timeoutMs` 与剩余预算中的较小者。示例允许前两次各用 8 秒，普通退避合计最多 750 毫秒，第三次只能使用余下时间。20 秒限制网络和退避等待，宿主暂停或阻塞事件循环可能推迟通知。过期后不再发包或接收迟到数据。
+
+- 只重试 `fetch` 阶段的临时失败。连接或读流异常为 `network_error`，超时为 `timeout`。`short_read` 要求实得小于预期且非已知本地越界。`http_status` 只接受 429、500、502、503、504。可见的 `Retry-After` 按秒数或 HTTP 日期解析，取服务器要求与随机退避的较大值。余额不足以等完并发起请求时直接返回原错。跨域时需由服务器公开该头。
+- 401、403、404、410、416、错误范围、超长响应、错误来源、解压失败、长度或内容 ID 校验失败均不自动重试。源返回不足的压缩字节仍须重新取得完整范围。自定义来源可抛出 `new ManifestError("network_error", "fetch", {}, true)` 标记临时连接失败。普通回调异常为 `source_error`，默认排除。
+- 一个物理区间只由库执行一次重试策略。稍后加入的读者沿用相同的 `requestId`、次数和剩余预算。取消单个读取只结束该读者的等待，最后一个读者取消或关闭时终止退避及在途请求。关闭清单丢弃迟到结果。其他已验证分片仍按缓存规则复用。清单下载和来源切换由应用负责，避免在外层重放同一次失败。
+- 诊断事件 `retry` 的 `attempt` 为刚失败的尝试序号，`delayMs` 和 `remainingMs` 为计划等待与当时余额。多读者会收到同一物理请求的各自事件。最终错误保留 `code`、`stage` 和 `attempt`。`retryStop` 为 `excluded` 时 `retryable` 为假，`attempts` 或 `budget` 表示临时故障已用完次数或没有足够时间。
+
 ## Worker 与异步续读
 
 `ManifestWorker` 在专用模块 Worker 中持有清单，适合避免大清单解析占用页面主线程。下面沿用前例的 `raw`、`expectedId`、`path` 和 `base`，由上层解析器提供请求标识及区间。`readRequests` 原样保留每个标识，返回结果可按上层格式库的续读协议交回。它只处理区间，不依赖 league-tools 的具体版本。
@@ -164,14 +205,14 @@ llvm-objdump -d --source --line-numbers --demangle --disassemble-symbols=header 
 | 资源或首次读取组合 | 原始 | gzip | Brotli |
 | --- | ---: | ---: | ---: |
 | `rman.wasm` | 46,850 | 18,717 | 16,109 |
-| `index.js` 含绑定、调度与诊断 | 20,901 | 7,663 | 6,996 |
+| `index.js` 含绑定、调度与诊断 | 23,267 | 8,509 | 7,754 |
 | `zstd.js` | 7,784 | 3,598 | 3,231 |
 | `blake3.js` | 12,157 | 4,664 | 4,166 |
-| HKDF、宿主 Zstd | 67,751 | 26,380 | 23,105 |
-| HKDF、JS Zstd | 75,535 | 29,978 | 26,336 |
-| BLAKE3、宿主 Zstd | 79,908 | 31,044 | 27,271 |
-| BLAKE3、JS Zstd | 87,692 | 34,642 | 30,502 |
-| Worker 额外两个模块 | 4,595 | 1,830 | 1,664 |
+| HKDF、宿主 Zstd | 70,117 | 27,226 | 23,863 |
+| HKDF、JS Zstd | 77,901 | 30,824 | 27,094 |
+| BLAKE3、宿主 Zstd | 82,274 | 31,890 | 28,029 |
+| BLAKE3、JS Zstd | 90,058 | 35,488 | 31,260 |
+| Worker 额外两个模块 | 4,595 | 1,831 | 1,662 |
 
 最后一行只统计 `worker.js` 与 `worker-entry.js` 的文件体积。主线程和 Worker 分别加载模块图。当测试服务器使用 `Cache-Control: no-store` 时，浏览器对 `index.js` 和 `worker.js` 各发起了两次请求。估算实际冷启动流量时还需计入重复传输。
 

@@ -31,6 +31,14 @@ npm pack ./web --dry-run --ignore-scripts
 
 Web 普通构建输出到 `web/dist`，调试构建和体积统计见 [Web 文档](web.md)。原生符号与脱敏材料见[诊断说明](diagnostics.md)。
 
+验证[共享区间重试](web.md#共享区间的有限重试)时，可用本地 16.24 LCU 清单 `02E01938AE89B069` 及 Bundle `4149FE4D28F76484` 的原始压缩区间 `[8789855, 8797599)`。第二个参数只含该段的 7,744 字节。脚本核对输入摘要，用 Node Zstd 独立展开作为读取预期，模拟 161 字节短读、共享取消、限流、超时、永久错误和坏内容。无需把原件放入版本库。
+
+```powershell
+node web/scripts/retry.mjs <清单文件> <压缩区间文件> [解包后的包根目录]
+```
+
+省略包目录时使用 `web/dist`。仅显式追加 `--online` 时另向 Riot CDN 读取同一区间，结果与故障注入分开报告。
+
 ## 从源码包安装
 
 ```sh
@@ -50,6 +58,14 @@ uv run --isolated --no-project --python 3.12 --with "${wheel}[edge]" python -I .
 ```
 
 检查版本、ABI 标签、原生模块、类型声明、许可证和第三方声明、依赖隔离及截断清单的错误字段。CI 在独立环境安装 wheel 后运行 pytest。发布工作流另行校验标签与 main 的关系，并为 Windows、Linux 和 macOS 构建 wheel。开发快照不能触发正式发布。
+
+### Apple Silicon 构建与重试
+
+[macOS ARM64 工作流](../.github/workflows/macos-arm.yml)先请求 GitHub 机器。手动运行主工作流时，`arm_queue_minutes` 可设为 1 至 60，默认 5。只有首次排队超时、确认取消且从未分配机器时，才请求一次 Codemagic M2。两处执行同一份[构建脚本](../.github/scripts/arm_build.sh)。GitHub 核对提交、SHA-256、文件集合和 ARM64 架构后再归集。已开始的编译、测试或校验失败会停止发布。
+
+启用时，默认分支须包含调度工作流。在 GitHub 设置环境 `macos-arm-retry` 的等待时间为 120 分钟。使用 M2 时，在 Codemagic 个人账户关联本仓的 [codemagic.yaml](../codemagic.yaml)，在 GitHub Actions 配置变量 `CODEMAGIC_APP_ID` 和密钥 `CODEMAGIC_API_TOKEN`。缺少令牌、免费分钟耗尽或 M2 排队 30 分钟仍未启动时，回到 GitHub，每隔至少两小时重试，最多三次。未配置等待时间时脚本拒绝提前重试。Codemagic 只负责编译和验证，上传权限仍在 GitHub。
+
+手动发布时，工作流所在提交可以晚于标签。Mac 构建机检出主任务核实的标签提交，用 CPython 3.12 隔离安装并运行 `check_wheel.py`。Intel 仍由原矩阵构建。五个 wheel 与源码包齐全后才上传。
 
 ## 双库离线验证
 
