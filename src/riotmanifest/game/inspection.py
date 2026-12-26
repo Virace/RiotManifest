@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from dataclasses import dataclass
 from os import PathLike, fspath
+from typing import Literal
 
 from riotmanifest.game.factory import (
     LCU_EXE_PATH,
@@ -19,9 +22,11 @@ from riotmanifest.game.factory import (
     _build_game_version_info,
     _is_not_newer_than_lcu,
     _LcuVersionResolver,
+    _ReadAt,
+    _version_bytes,
 )
 from riotmanifest.game.metadata import expected_manifest_id
-from riotmanifest.manifest import Manifest
+from riotmanifest.manifest import File, Manifest
 
 StrPath = str | PathLike[str]
 
@@ -33,6 +38,15 @@ GAME_EXE_PATH = "League of Legends.exe"
 
 class ManifestInspectionError(LeagueManifestError):
     """任意 manifest 探测过程中的错误."""
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestInspection:
+    """从已有清单读取的单侧版本。未找到版本载体时类型为 unknown，版本为 None."""
+
+    artifact_group: Literal["game", "lcu", "unknown"]
+    manifest_id: str
+    version: VersionInfo | None
 
 
 class LeagueManifestInspector:
@@ -86,23 +100,43 @@ class LeagueManifestInspector:
         """
         source_ref = fspath(source)
         with Manifest(source_ref, expected_id=expected_manifest_id(source_ref)) as manifest:
-            artifact_group = self._detect_artifact_group(manifest)
-            manifest_id = f"{manifest.manifest_id:016X}"
-            if artifact_group == "lcu":
-                version = self._lcu_version_resolver._resolve_from_manifest(manifest)
-            elif artifact_group == "game":
-                version = self._resolve_game_version(manifest)
-            else:
-                version = None
+            result = self.inspect_open(manifest)
 
         return ManifestRef(
-            artifact_group=artifact_group,
+            artifact_group=result.artifact_group,
             region=INSPECTION_REGION,
             source=INSPECTION_SOURCE,
             url=source_ref,
-            manifest_id=manifest_id,
-            version=version,
+            manifest_id=result.manifest_id,
+            version=result.version,
         )
+
+    def inspect_open(
+        self, manifest: Manifest, *, read_at: Callable[[File, int, int], bytes] | None = None
+    ) -> ManifestInspection:
+        """借用已打开的 GAME 或 LCU 清单，按需读取版本，不重开或关闭清单.
+
+        Args:
+            manifest: 调用方持有的固定版本清单。
+            read_at: 可选同步回调，接收目标 File、文件内偏移及长度，返回等长的已验证字节。
+                默认沿用清单的读取器。回调负责来源身份、内容校验和取消，异常原样传递。
+
+        Returns:
+            类型、16 位十六进制清单 ID 和精确版本。没有载体时返回 unknown 和 None。
+
+        Raises:
+            LeagueManifestError: 类型冲突、元数据损坏或无法提取精确版本。
+            ManifestError: 清单已关闭、读取失败或回调返回的长度不符。
+        """
+        manifest._require_open()
+        group = self._detect_artifact_group(manifest)
+        version = None
+        if group == "lcu":
+            version = self._lcu_version_resolver._resolve_from_manifest(manifest, read_at)
+        elif group == "game":
+            version = self._resolve_game_version(manifest, read_at)
+        manifest._require_open()
+        return ManifestInspection(group, f"{manifest.manifest_id:016X}", version)
 
     def inspect_pair(
         self,
@@ -190,7 +224,7 @@ class LeagueManifestInspector:
         )
 
     @staticmethod
-    def _detect_artifact_group(manifest: Manifest) -> str:
+    def _detect_artifact_group(manifest: Manifest) -> Literal["game", "lcu", "unknown"]:
         """根据强特征文件判断 manifest 类型."""
         has_game_markers = any(
             path in manifest.files
@@ -214,16 +248,16 @@ class LeagueManifestInspector:
             return "lcu"
         return "unknown"
 
-    def _resolve_game_version(self, manifest: Manifest) -> VersionInfo:
+    def _resolve_game_version(self, manifest: Manifest, read_at: _ReadAt | None = None) -> VersionInfo:
         """优先读取小型元数据文件，旧版清单回退到游戏 PE 的版本资源."""
         if GAME_CONTENT_METADATA_PATH in manifest.files:
-            with manifest.open(GAME_CONTENT_METADATA_PATH) as source:
-                return _build_game_version_info(_extract_game_version_from_metadata(source.read()))
+            payload = _version_bytes(manifest.files[GAME_CONTENT_METADATA_PATH], read_at)
+            return _build_game_version_info(_extract_game_version_from_metadata(payload))
         if GAME_EXE_PATH not in manifest.files:
             raise ManifestInspectionError(
                 f"清单 {manifest.manifest_id:016X} 中不存在目标文件 {GAME_EXE_PATH}"
             )
-        return self._lcu_version_resolver._read_windows_version(manifest, GAME_EXE_PATH)
+        return self._lcu_version_resolver._read_windows_version(manifest, GAME_EXE_PATH, read_at)
 
     @staticmethod
     def _split_pair(inspected: list[ManifestRef]) -> tuple[ManifestRef, ManifestRef]:
