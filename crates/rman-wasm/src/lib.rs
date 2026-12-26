@@ -4,7 +4,7 @@
 //! 其中字符串用低 32 位地址和高 32 位长度借用索引，下一次调用前必须读完。
 //! 宿主永远不向 Rust 传指针，也无需维护分配和释放的配对关系。
 
-use rman_core::{Error, Header, Manifest};
+use rman_core::{Error, Header, Manifest, ReadBudget, TransferLimits};
 use std::cell::RefCell;
 
 // 每个 Worker 独立实例化模块。共享线性内存时不能使用单线程分配器。
@@ -197,6 +197,65 @@ pub extern "C" fn plan(index: usize) -> i32 {
     })
 }
 
+fn transfer_limits(gap_bytes: u32) -> TransferLimits {
+    TransferLimits {
+        gap_bytes,
+        max_span: 1 << 20,
+        max_expanded: 4 << 20,
+    }
+}
+
+/// 每行依次为文件序号、偏移和长度，文件大小与分片身份均由核心核对。
+#[unsafe(no_mangle)]
+pub extern "C" fn plan_batches(
+    logical: u64,
+    expanded: u64,
+    compressed: u64,
+    gap_bytes: u32,
+) -> i32 {
+    query(|state| {
+        let Some(manifest) = &state.manifest else {
+            return -2;
+        };
+        let (rows, remainder) = state.input.as_chunks::<20>();
+        if !remainder.is_empty() {
+            return -2;
+        }
+        let requests: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    u32::from_le_bytes(row[..4].try_into().unwrap()) as usize,
+                    u64::from_le_bytes(row[4..12].try_into().unwrap()),
+                    u64::from_le_bytes(row[12..].try_into().unwrap()),
+                )
+            })
+            .collect();
+        let budget = ReadBudget {
+            logical,
+            expanded,
+            compressed,
+        };
+        let batches = match manifest.plan_batches(&requests, budget, transfer_limits(gap_bytes)) {
+            Ok(value) => value,
+            Err(error) => return failure(&mut state.output, error),
+        };
+        state.output.reserve(batches.len() * 7);
+        for batch in &batches {
+            state.output.extend_from_slice(&[
+                batch.start as u64,
+                batch.end as u64,
+                batch.logical,
+                batch.expanded,
+                batch.compressed,
+                batch.transfer,
+                u64::from(batch.oversized),
+            ]);
+        }
+        batches.len() as i32
+    })
+}
+
 /// 宿主只传按物理位置排序的分片序号，长度和偏移取自当前清单。
 #[unsafe(no_mangle)]
 pub extern "C" fn transfer_ends(gap_bytes: u32) -> i32 {
@@ -213,7 +272,7 @@ pub extern "C" fn transfer_ends(gap_bytes: u32) -> i32 {
             let chunk = manifest.chunks[i];
             (u64::from(chunk.bundle), chunk)
         });
-        let ends = rman_core::transfer_ends(chunks, gap_bytes, 1 << 20, 4 << 20);
+        let ends = transfer_limits(gap_bytes).ends(chunks);
         state.output.extend(ends.into_iter().map(|n| n as u64));
         state.output.len() as i32
     })

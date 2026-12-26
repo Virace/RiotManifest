@@ -17,6 +17,30 @@ export interface Span {
   readonly length: bigint;
 }
 
+export interface FileSpan extends Span {
+  readonly path: string;
+}
+
+/** 未指定的维度不限制批次，0 是有效的字节上限。 */
+export interface ReadBudget {
+  readonly maxLogicalBytes?: bigint;
+  readonly maxExpandedBytes?: bigint;
+  /** 只约束去重后的目标分片，不含物理间隙。 */
+  readonly maxCompressedBytes?: bigint;
+}
+
+/** 原请求的半开下标区间 [start, end)，各批独立按冷缓存估算。 */
+export interface ReadBatch {
+  readonly start: number;
+  readonly end: number;
+  readonly logicalBytes: bigint;
+  readonly expandedBytes: bigint;
+  readonly compressedBytes: bigint;
+  /** 含间隙，不含重试。跨文件共享的分片归首次用到它的文件。 */
+  readonly transferBytes: bigint;
+  readonly oversized: boolean;
+}
+
 export interface Chunk {
   /** 物理记录序号，只在本次打开的清单中有效。 */
   readonly index: number;
@@ -59,6 +83,7 @@ interface Wasm {
   lookup(): number;
   file(index: number): number;
   plan(index: number): number;
+  plan_batches(logical: bigint, expanded: bigint, compressed: bigint, gapBytes: number): number;
   transfer_ends(gapBytes: number): number;
   verify(index: number, actual: bigint): number;
 }
@@ -78,9 +103,11 @@ async function compile(): Promise<WebAssembly.Module> {
   }
 }
 
+const MAX_U64 = 0xffff_ffff_ffff_ffffn;
+
 function checkU64(value: bigint): void {
   if (typeof value !== "bigint" || value < 0n) throw new ManifestError("invalid_range", "plan");
-  if (value > 0xffff_ffff_ffff_ffffn) throw new ManifestError("overflow", "plan");
+  if (value > MAX_U64) throw new ManifestError("overflow", "plan");
 }
 
 /** 一个实例只处理一个清单。每次内存增长后重新取视图，调用之间不保留 Wasm 借用。 */
@@ -94,7 +121,7 @@ export class Core {
       : source ?? await (defaultModule ??= compile());
     const instance = await WebAssembly.instantiate(module);
     const wasm = instance.exports;
-    const methods = ["reserve", "output", "header", "parse", "lookup", "file", "plan", "transfer_ends", "verify"];
+    const methods = ["reserve", "output", "header", "parse", "lookup", "file", "plan", "plan_batches", "transfer_ends", "verify"];
     if (!(wasm.memory instanceof WebAssembly.Memory) || methods.some((name) => typeof wasm[name] !== "function")) {
       throw new ManifestError("abi_mismatch", "open");
     }
@@ -203,6 +230,33 @@ export class Core {
       });
     }
     return { hashType: number(0), parts, unique };
+  }
+
+  planBatches(
+    indices: number | readonly number[], ranges: readonly Span[], budget: ReadBudget = {},
+  ): ReadBatch[] {
+    const { maxLogicalBytes = MAX_U64, maxExpandedBytes = MAX_U64, maxCompressedBytes = MAX_U64 } = budget;
+    for (const limit of [maxLogicalBytes, maxExpandedBytes, maxCompressedBytes]) {
+      if (typeof limit !== "bigint" || limit < 0n || limit > MAX_U64) throw new ManifestError("invalid_option", "plan");
+    }
+    const bytes = this.input(ranges.length * 20);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    for (const [i, { offset, length }] of ranges.entries()) {
+      checkU64(offset);
+      checkU64(length);
+      view.setUint32(i * 20, typeof indices === "number" ? indices : indices[i]!, true);
+      view.setBigUint64(i * 20 + 4, offset, true);
+      view.setBigUint64(i * 20 + 12, length, true);
+    }
+    const count = this.wasm.plan_batches(maxLogicalBytes, maxExpandedBytes, maxCompressedBytes, this.gapBytes);
+    const { number, word } = this.result(count);
+    return Array.from({ length: count }, (_, i) => {
+      const row = i * 7;
+      return {
+        start: number(row), end: number(row + 1), logicalBytes: word(row + 2), expandedBytes: word(row + 3),
+        compressedBytes: word(row + 4), transferBytes: word(row + 5), oversized: !!word(row + 6),
+      };
+    });
   }
 
   /** 冷缓存估算与实际缺片共用分段规则。只把待取的分片序号送回索引。 */

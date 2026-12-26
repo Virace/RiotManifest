@@ -12,7 +12,7 @@ MAX_SIZE = 128 * 1024 * 1024
 
 def validate(payloads: dict[str, bytes], version: str) -> None:
     """每种 ABI 只接受一个当前版本的 Apple Silicon wheel."""
-    tags = {"cp310-abi3"}
+    tags = {"cp311-abi3"}
     if len(payloads) != len(tags):
         raise ValueError("Unexpected ARM wheel count")
     for name, data in payloads.items():

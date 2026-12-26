@@ -23,8 +23,8 @@ def main() -> None:
     package = distribution("riotmanifest")
     if package.version != args.version:
         raise RuntimeError(f"Expected {args.version}, installed {package.version}")
-    if "Tag: cp310-abi3-" not in (package.read_text("WHEEL") or ""):
-        raise RuntimeError("Expected a CPython 3.10+ abi3 wheel")
+    if "Tag: cp311-abi3-" not in (package.read_text("WHEEL") or ""):
+        raise RuntimeError("Expected a CPython 3.11+ abi3 wheel")
     # 编辑安装也带 abi3 标签，但可能只包含指向本地源码树的 .pth。
     files = {file.as_posix(): file for file in package.files or ()}
     if not any(file.suffix in {".pyd", ".so"} and file.locate().is_file() for file in files.values()):

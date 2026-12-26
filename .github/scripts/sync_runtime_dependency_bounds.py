@@ -5,14 +5,9 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import tomllib
 from collections.abc import Iterable
 from pathlib import Path
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - exercised on Python 3.10
-    import tomli as tomllib
-
 
 DEPENDENCY_LINE_RE = re.compile(
     r'(?P<prefix>\s*")'

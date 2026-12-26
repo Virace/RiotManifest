@@ -43,6 +43,28 @@ with Manifest(url) as manifest, manifest.open(path) as stream:
 
 上层格式可直接消费只读流，WAD 组合入口见 [WAD 按需提取](extractor.md)。
 
+## 按预算分批
+
+从 Python 包 3.1.0 起，`file.plan_batches` 可以在读取前按请求顺序划分批次。每批取满足所有上限的最长连续区间。消费完这一批再读下一批，可以减少尚未使用的分片被缓存淘汰的机会。
+
+```python
+def read_in_order(file, ranges, consume):
+    batches = file.plan_batches(ranges, max_logical_bytes=16 << 20, max_expanded_bytes=8 << 20)
+    with file.open() as stream:
+        for batch in batches:
+            if batch.oversized:
+                consume(stream.read_at(*ranges[batch.start]))
+                continue
+            for data in stream.read_many(ranges[batch.start:batch.end]):
+                consume(data)
+```
+
+这里的 `ranges` 是可切片的区间列表，`consume` 由应用提供。空列表返回空元组。合法零长度请求仍占一个下标。任意区间非法时整次规划失败。上限可为 0，省略全部上限可直接估算整组请求。应用还可按业务分组或后续解压内存提前拆分输入。
+
+同一份清单中的多个文件可以共享预算。例如 `manifest.plan_batches([(file, 0, 16), (other_path, 4, 8)], max_expanded_bytes=8 << 20)` 按文件视图或路径定位请求。逻辑长度合计 24 字节。每批内相同校验算法和 ID 的分片只计一次，跨批重新计费。
+
+规划只查清单，各批独立按冷缓存估算。`max_compressed_bytes` 约束去重分片的压缩字节，`transfer_bytes` 还包括[合并小间隙](#合并小间隙)的额外字节。估算假设每批每个文件执行一次批读，共享分片归首次用到它的文件。实际流量还会受缓存、读取顺序、在途请求和重试影响，见 [ReadBatch 字段](API.md#规划与区间读取)。
+
 ## 异步读取与取消
 
 `aread_at`、`aread_many` 使用和同步读取相同的缓存与请求池。`prefetch(ranges)` 异步预取覆盖这些区间的完整分片，只在缓存预算内保留已验证的字节。新发起的交互读取优先于尚未执行的预取。
@@ -94,7 +116,7 @@ with Manifest(Path("game.manifest"), range_source=Path("bundles")) as manifest:
 
 ### 合并小间隙
 
-当前源码支持 `read_gap_bytes`，PyPI 3.0.1 尚无此参数。多个偏移已经确定时，一次传给 `read_many`、`aread_many` 或 `prefetch`。读取器先复用缓存和在途分片，再按同一 Bundle 内的物理位置排列缺片。不会等待后续调用来凑请求。
+从 Python 包 3.1.0 起，`Manifest` 支持 `read_gap_bytes`。多个偏移已经确定时，一次传给 `read_many`、`aread_many` 或 `prefetch`。读取器先复用缓存和在途分片，再按同一 Bundle 内的物理位置排列缺片。不会等待后续调用来凑请求。
 
 默认只合并紧邻分片，按批解压。设置正数后，每次合并请求的压缩跨度和目标展开量各不超过 2 MiB，所有间隙合计不超过 `read_gap_bytes`。间隙随单段 Range 取回，跳过解压、校验和缓存。单个超预算分片仍独自完整读取。这个选项与批量下载的 `gap_tolerance` 相互独立。
 

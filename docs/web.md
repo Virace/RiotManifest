@@ -93,9 +93,34 @@ try {
 
 清单最多展开 256 MiB，单个分片最多压缩 65 MiB、展开 64 MiB。JS 回退使用 `fzstd`，最多支持 32 MiB 的回溯距离，且不单独核对 Zstd 的可选帧校验和。有更大回溯窗口或依赖帧校验和的来源请使用具备相应能力的宿主解码器。分片始终按清单指定算法验证。SHA-512、SHA-256 和 RMAN 2.0 的 HKDF 使用 Web Crypto，需要安全上下文。RMAN 2.1 的 BLAKE3 在首次相关读取时才加载 `blake3.js`。
 
+### 按预算分批
+
+从 npm `riotmanifest@3.2.0` 起，`file.planBatches` 按原顺序把相邻请求组成满足全部预算的最大批次。规划只查清单。下面的 `file` 来自 `manifest.openFile(path)`，`consume` 由应用提供。
+
+```js
+async function readInOrder(file, ranges, consume) {
+  const budget = { maxLogicalBytes: 16n << 20n, maxExpandedBytes: 8n << 20n };
+  for (const batch of file.planBatches(ranges, budget)) {
+    const { start, end, oversized } = batch;
+    if (oversized) {
+      const { offset, length } = ranges[start];
+      await consume(await file.readAt(offset, length));
+      continue;
+    }
+    for (const bytes of await file.readMany(ranges.slice(start, end))) await consume(bytes);
+  }
+}
+```
+
+跨文件时调用 `manifest.planBatches([{ path, offset: 0n, length: 16n }, { path: otherPath, offset: 4n, length: 8n }], budget)`。Worker 端使用 `await worker.planBatches(requests, budget, { signal })`，同样传入含路径的 `FileSpan[]`。取消后调用方停止等待。同一批内按清单、算法和分片 ID 去重，重复或重叠请求保留各自的下标。
+
+- `ReadBudget` 的三个字节上限都使用无符号 64 位 `bigint`。`maxLogicalBytes` 约束请求长度之和，`maxExpandedBytes` 和 `maxCompressedBytes` 约束去重分片的展开和压缩字节。0 有效，省略上限可直接估算整组请求。
+- `ReadBatch.start` 和 `end` 是原数组的半开下标（`number`）。空数组返回空数组，合法空区间保留下标。单项超预算时独占一批并设置 `oversized: true`，后续请求继续分批。任意区间非法时整次规划失败。
+- `logicalBytes`、`expandedBytes`、`compressedBytes` 是三项预算的实际计费值。`transferBytes` 还包括预计跨越的间隙。每批按冷缓存、每个文件一次批读估算，共享分片归首次用到它的文件。实际传输会受缓存、调度和重试影响。
+
 ### 合并小间隙
 
-当前源码的 `Manifest.open` 和 `ManifestWorker.open` 接受 `readGapBytes`，npm 3.1.0 尚无此选项。传入 0 到 32768 的整数（`number`），限制每次连续请求中所有间隙的总字节数。默认 0 关闭跨间隙合并。把已知区间一次传给 `readMany` 或 `prefetch`，读取器扣除缓存和在途命中后再规划缺片。间隙只随响应取回，不解压、校验或缓存。
+从 Web 3.2.0 起，`Manifest.open` 和 `ManifestWorker.open` 接受 `readGapBytes`。传入 0 到 32768 的整数（`number`），限制每次连续请求中所有间隙的总字节数。默认 0 关闭跨间隙合并。把已知区间一次传给 `readMany` 或 `prefetch`，读取器扣除缓存和在途命中后再规划缺片。间隙只随响应取回，不解压、校验或缓存。
 
 在[上面的示例](#从原始清单开始)中取得 `raw`、`base` 和 `expectedId` 后，可以用同一份 GAME 16.24 清单读取云顶地图。
 

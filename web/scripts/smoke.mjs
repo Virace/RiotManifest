@@ -48,6 +48,14 @@ for (const [id, rows] of Object.entries(Object.groupBy(samples, (row) => row.man
         assert.equal(file.size, BigInt(row.size));
         assert.equal(plan.hashType, row.hashType);
         assert.equal(plan.compressedBytes, BigInt(row.compressedBytes));
+        // 第二段完全落在第一段内，逻辑长度增加一个字节，传输量仍等于固定样本。
+        const spans = requests.map((span) => ({ ...span, path: row.path }));
+        const batches = manifest.planBatches(spans, { maxCompressedBytes: BigInt(row.compressedBytes) });
+        assert.equal(batches.length, 1);
+        assert.equal(batches[0].logicalBytes, length + 1n);
+        assert.equal(batches[0].transferBytes, BigInt(row.compressedBytes));
+        const split = file.planBatches(requests, { maxLogicalBytes: 1n });
+        assert.deepEqual(split.map(({ start, end, oversized }) => [start, end, oversized]), [[0, 1, true], [1, 2, false]]);
         const [full, overlap] = await readRequests(file, requests);
         assert.equal(Buffer.from(full.bytes).toString("hex"), row.hex);
         assert.equal(overlap.id, 2);

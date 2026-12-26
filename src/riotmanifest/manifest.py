@@ -66,6 +66,33 @@ class Plan(NamedTuple):
         return sum({part.chunk.id: part.chunk.compressed_size for part in self.parts}.values())
 
 
+class ReadBatch(NamedTuple):
+    """按原始索引切片 [start, end) 的冷缓存估算。transfer_bytes 包含预计间隙."""
+
+    start: int
+    end: int
+    logical_bytes: int
+    expanded_bytes: int
+    compressed_bytes: int
+    transfer_bytes: int
+    oversized: bool
+
+
+def _validate_range(offset: int, length: int) -> None:
+    if type(offset) is not int or type(length) is not int or min(offset, length) < 0:
+        raise ValueError
+    if max(offset, length) > _MAX_U64:
+        raise OverflowError
+
+
+def _limit(value: int | None) -> int:
+    if value is None:
+        return _MAX_U64
+    if type(value) is not int or not 0 <= value <= _MAX_U64:
+        raise ValueError("分批预算必须是无符号 64 位整数")
+    return value
+
+
 def restore(chunk: Chunk, hash_type: int, compressed: bytes) -> bytes:
     """展开并校验完整的物理分片.
 
@@ -191,15 +218,38 @@ class File:
         try:
             args = list(ranges)
             for offset, length in args:
-                if type(offset) is not int or type(length) is not int or min(offset, length) < 0:
-                    raise ValueError
-                if max(offset, length) > _MAX_U64:
-                    raise OverflowError
+                _validate_range(offset, length)
             algorithm, parts = self.manifest._index.plan(self.index, args)
         except (TypeError, ValueError, OverflowError) as exc:
             code = "overflow" if isinstance(exc, OverflowError) else "invalid_range"
             raise ManifestError(code, "plan", file_index=self.index, manifest_id=self.manifest.manifest_id) from None
         return Plan(algorithm, tuple(Part(i, start, size, dest, Chunk(*chunk)) for i, start, size, dest, chunk in parts))
+
+    def plan_batches(
+        self,
+        ranges: Iterable[tuple[int, int]],
+        *,
+        max_logical_bytes: int | None = None,
+        max_expanded_bytes: int | None = None,
+        max_compressed_bytes: int | None = None,
+    ) -> tuple[ReadBatch, ...]:
+        """按消费顺序规划本文件的批次，预算和返回值与 Manifest.plan_batches 一致.
+
+        Args:
+            ranges: 按消费顺序给出的 (offset, length)。
+            max_logical_bytes: 每批逻辑请求字节上限，含重复请求。
+            max_expanded_bytes: 每批去重分片的展开字节上限。
+            max_compressed_bytes: 每批去重分片的压缩字节上限，不含间隙。
+
+        Returns:
+            含原请求下标和冷缓存成本的批次。单项超预算时单独成批。
+        """
+        return self.manifest.plan_batches(
+            ((self, offset, length) for offset, length in ranges),
+            max_logical_bytes=max_logical_bytes,
+            max_expanded_bytes=max_expanded_bytes,
+            max_compressed_bytes=max_compressed_bytes,
+        )
 
     def open(self) -> FileSource:
         """打开独立游标，与同清单文件共享验证缓存和在途请求.
@@ -504,6 +554,49 @@ class Manifest:
                 actual=file.manifest.manifest_id if isinstance(file, File) else None,
             )
         return file
+
+    def plan_batches(
+        self,
+        requests: Iterable[tuple[File | str, int, int]],
+        *,
+        max_logical_bytes: int | None = None,
+        max_expanded_bytes: int | None = None,
+        max_compressed_bytes: int | None = None,
+    ) -> tuple[ReadBatch, ...]:
+        """按输入顺序取满足全部预算的最长连续批次，不读取 Bundle.
+
+        Args:
+            requests: 本清单的 (文件或路径, offset, length)，重复项和空区间都保留原位置。
+            max_logical_bytes: 每批请求长度之和的上限。
+            max_expanded_bytes: 每批跨文件去重后分片的展开字节上限。
+            max_compressed_bytes: 每批去重后分片的压缩字节上限，不含间隙。
+
+        Returns:
+            各批独立按冷缓存估算。单项超预算时独占一批并标记 oversized。
+
+        Raises:
+            ManifestError: 文件不可用，或任一区间无效。
+            ValueError: 预算不是无符号 64 位整数。
+        """
+        self._require_open()
+        budget = (_limit(max_logical_bytes), _limit(max_expanded_bytes), _limit(max_compressed_bytes))
+        indices: dict[str, int] = {}
+        rows = []
+        index = None
+        try:
+            for file, offset, length in requests:
+                if isinstance(file, str):
+                    if file not in indices:
+                        indices[file] = self.resolve(file).index
+                    index = indices[file]
+                else:
+                    index = self.resolve(file).index
+                _validate_range(offset, length)
+                rows.append((index, offset, length))
+        except (TypeError, ValueError, OverflowError) as exc:
+            code = "overflow" if isinstance(exc, OverflowError) else "invalid_range"
+            raise ManifestError(code, "plan", file_index=index, manifest_id=self.manifest_id) from None
+        return tuple(ReadBatch(*row) for row in self._reader._plan_batches(self._index, rows, budget))
 
     def open(self, file: File | str) -> FileSource:
         """按路径或视图打开原始逻辑文件，此时不发出正文请求.

@@ -4,7 +4,7 @@ mod batch;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
-use rman_core::{Chunk, Code, Error, Manifest, Stage};
+use rman_core::{Chunk, Code, Error, Manifest, ReadBudget, Stage, TransferLimits};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -64,6 +64,7 @@ type FileInfo = (
 );
 type ChunkInfo = (u64, u64, u64, u32, u32);
 type SliceInfo = (u32, u32, u32, u64, ChunkInfo);
+type BatchInfo = (usize, usize, u64, u64, u64, u64, bool);
 type Difference = (Vec<&'static str>, bool, Option<String>, Option<String>);
 
 fn chunk_info(manifest: &Manifest, chunk: &Chunk) -> ChunkInfo {
@@ -256,6 +257,40 @@ impl Index {
             .collect();
         Ok((plan.hash_type, parts))
     }
+
+    fn plan_batches(
+        &self,
+        py: Python<'_>,
+        requests: Vec<(usize, u64, u64)>,
+        budget: (u64, u64, u64),
+        gap_bytes: u32,
+        max_expanded: u64,
+    ) -> PyResult<Vec<BatchInfo>> {
+        let limits = transfer_limits(gap_bytes, max_expanded);
+        let (logical, expanded, compressed) = budget;
+        let budget = ReadBudget {
+            logical,
+            expanded,
+            compressed,
+        };
+        let batches = py
+            .detach(|| self.inner.plan_batches(&requests, budget, limits))
+            .map_err(|e| self.error(e))?;
+        Ok(batches
+            .into_iter()
+            .map(|b| {
+                (
+                    b.start,
+                    b.end,
+                    b.logical,
+                    b.expanded,
+                    b.compressed,
+                    b.transfer,
+                    b.oversized,
+                )
+            })
+            .collect())
+    }
 }
 
 fn unpack_chunk(chunk: ChunkInfo) -> (Chunk, u64) {
@@ -273,22 +308,25 @@ fn unpack_chunk(chunk: ChunkInfo) -> (Chunk, u64) {
 }
 
 /// 连续读取沿用原有的分批解压。启用跨间隙读取时，整段也受展开预算限制。
+fn transfer_limits(gap_bytes: u32, max_expanded: u64) -> TransferLimits {
+    TransferLimits {
+        gap_bytes,
+        max_span: 2 << 20,
+        max_expanded: if gap_bytes == 0 {
+            u64::MAX
+        } else {
+            max_expanded
+        },
+    }
+}
+
 #[pyfunction]
 fn transfer_ends(chunks: Vec<ChunkInfo>, gap_bytes: u32, max_expanded: u64) -> Vec<usize> {
     let chunks = chunks.into_iter().map(|info| {
         let (chunk, bundle) = unpack_chunk(info);
         (bundle, chunk)
     });
-    rman_core::transfer_ends(
-        chunks,
-        gap_bytes,
-        2 << 20,
-        if gap_bytes == 0 {
-            u64::MAX
-        } else {
-            max_expanded
-        },
-    )
+    transfer_limits(gap_bytes, max_expanded).ends(chunks)
 }
 
 #[pyfunction]

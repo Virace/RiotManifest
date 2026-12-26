@@ -10,7 +10,7 @@
 ## 3.0 实现约束
 
 - RMAN 2.0 / 2.1 解析、索引、区间规划和校验规则集中在 `crates/rman-core`，保持无 I/O。原生执行放在 `rman-native`，由 `rman-python` 接入 Python。浏览器通过 `rman-wasm` 使用同一核心，传输、解压、缓存和 Worker 调度由 `web/` 负责。
-- Python 支持 CPython 3.10+，以 Maturin 和 PyO3 构建 `riotmanifest._native`（abi3）。不恢复纯 Python 回退或 2.x 适配层。提供通用文件区间源，WAD / BIN 格式和目录比较由 league-tools 维护，跨库编排由应用负责。两库独立构建和安装。跨库示例和组合测试放在 `scripts/wad/`，不随包分发。`edge` 保持可选。公共接口变动同步检查类型声明和 [API 文档](docs/API.md)。
+- Python 支持 CPython 3.11+，以 Maturin 和 PyO3 构建 `riotmanifest._native`（abi3）。不恢复纯 Python 回退或 2.x 适配层。提供通用文件区间源，WAD / BIN 格式和目录比较由 league-tools 维护，跨库编排由应用负责。两库独立构建和安装。跨库示例和组合测试放在 `scripts/wad/`，不随包分发。`edge` 保持可选。公共接口变动同步检查类型声明和 [API 文档](docs/API.md)。
 - 区间采用左闭右开语义，Web 的 64 位字段使用 `bigint`。保留长度、范围和分片内容校验，按 `code` 和 `stage` 报告错误。Web 只读，应用传入清单，浏览器跨域查询 GAME 版本有 [CORS 限制](docs/web.md#在网页中发现-game-版本)。
 - 修改[更新器](docs/update.md)时保留只读验证、原件保护和逐文件原子替换。目标失败时不推进其安装状态或清理旧文件。旧版及损坏状态不能授权跳过校验、移动或删除文件。
 

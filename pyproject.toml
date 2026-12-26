@@ -1,6 +1,6 @@
 [project]
 name = "riotmanifest"
-version = "3.0.1"
+version = "3.1.0"
 description = "Read, verify, download and update Riot Manifest files using a native Rust index."
 authors = [
     { name = "Virace", email = "Virace@aliyun.com" }
@@ -12,10 +12,9 @@ dependencies = [
 readme = "README.md"
 license = "GPL-3.0-only"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt"]
-requires-python = ">= 3.10"
+requires-python = ">= 3.11"
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -25,7 +24,7 @@ classifiers = [
 
 [project.optional-dependencies]
 edge = [
-    "dnspython>=2.8",
+    "dnspython>=2.9.2",
 ]
 
 [project.urls]
@@ -74,7 +73,7 @@ dev = [
     "pytest>=9.0.2",
     "pytest-cov>=7.0.0",
     "ruff>=0.15.4",
-    "dnspython>=2.8",
+    "dnspython>=2.9.2",
 ]
 
 [tool.pytest.ini_options]
@@ -85,7 +84,7 @@ markers = [
 
 [tool.ruff]
 line-length = 130
-target-version = "py310"
+target-version = "py311"
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "D"]
 [tool.ruff.lint.pydocstyle]

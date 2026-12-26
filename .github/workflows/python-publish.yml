@@ -147,7 +147,7 @@ jobs:
           files=(dist/*)
           [[ ${#files[@]} == 6 && -f "$prefix.tar.gz" ]]
           for tag in 'win_amd64' 'manylinux*x86_64' 'manylinux*aarch64' 'macosx_*_x86_64' 'macosx_*_arm64'; do
-            matches=("$prefix"-cp310-abi3-$tag.whl)
+            matches=("$prefix"-cp311-abi3-$tag.whl)
             [[ ${#matches[@]} == 1 ]]
           done
 

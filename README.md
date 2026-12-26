@@ -1,7 +1,7 @@
 # RiotManifest
 
 [![PyPI](https://img.shields.io/pypi/v/riotmanifest?logo=pypi&logoColor=white)](https://pypi.org/project/riotmanifest/)
-[![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![PyPI - Downloads](https://img.shields.io/pypi/dm/riotmanifest?logo=pypi&logoColor=white)](https://pypi.org/project/riotmanifest/)
 [![Release Workflow](https://github.com/Virace/RiotManifest/actions/workflows/python-publish.yml/badge.svg)](https://github.com/Virace/RiotManifest/actions/workflows/python-publish.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/Virace/RiotManifest?logo=github)](https://github.com/Virace/RiotManifest/releases)
@@ -11,7 +11,7 @@ RiotManifest 用于查询 Riot 的 RMAN 2.0 / 2.1 清单。可以按偏移读一
 
 ## 从清单读取文件
 
-使用 CPython 3.10 或更高版本，执行 `python -m pip install "riotmanifest==3.0.1"`。需要节点优选时安装 `riotmanifest[edge]==3.0.1`。使用兼容 wheel 无需本机编译。从源码构建需安装 Rust stable、平台 C/C++ 编译工具和 uv，在仓库根目录执行 `uv sync --locked`。
+使用 CPython 3.11 或更高版本，执行 `python -m pip install "riotmanifest==3.1.0"`。需要节点优选时安装 `riotmanifest[edge]==3.1.0`。使用兼容 wheel 无需本机编译。从源码构建需安装 Rust stable、平台 C/C++ 编译工具和 uv，在仓库根目录执行 `uv sync --locked`。
 
 ```python
 from riotmanifest import Manifest
@@ -39,6 +39,7 @@ with Manifest(url, expected_id=0x71598DE0893FA296) as manifest:
 | 任务 | Python 入口 | 说明 |
 | --- | --- | --- |
 | 查语言、路径和物理分片 | `Manifest.files`、`filter_files`、`chunk_locations` | [清单与下载](docs/manifest.md) |
+| 按缓存预算分批读取 | `file.plan_batches(...)`、`manifest.plan_batches(...)` | [单文件与跨文件分批](docs/reader.md#按预算分批) |
 | 估算流量、完整下载 | `plan_download(manifest, files)`、`await manifest.download(files, output_dir)` | [作业规划与进度](docs/manifest.md#批量下载) |
 | 仅验证、修复或增量更新 | `await ManifestUpdater(manifest, output_dir).sync(...)`、`sync_many` | [状态和原件保护](docs/update.md) |
 | 比较两个版本的文件 | `diff_manifests` | [文件差异](docs/diff.md) |
