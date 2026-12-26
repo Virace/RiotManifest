@@ -1,7 +1,7 @@
 import {
   fetchBundles, localBundles, Manifest, ManifestError,
   type Diagnostic, type FailureContext, type FetchOptions, type FileInfo, type Listeners, type OpenOptions,
-  type Progress, type Query, type ReadOptions, type ReadPlan, type Span, type Summary,
+  type FileSpan, type Progress, type Query, type ReadBatch, type ReadBudget, type ReadOptions, type ReadPlan, type Span, type Summary,
 } from "./index.js";
 import { listener, validOperationId } from "./events.js";
 
@@ -14,6 +14,7 @@ export interface WorkerOptions extends Omit<OpenOptions, keyof Listeners | "sour
 type Command =
   | { action: "open"; raw: Uint8Array; options: WorkerOptions; progress: boolean; diagnostic: boolean }
   | { action: "files"; query: Query }
+  | { action: "planBatches"; requests: readonly FileSpan[]; budget?: ReadBudget; operationId?: string }
   | { action: "plan" | "read" | "prefetch"; path: string; ranges: readonly Span[]; operationId?: string }
   | { action: "cancel" | "reset" };
 
@@ -125,6 +126,10 @@ export class ManifestWorker {
     return this.call({ action: "plan", path, ranges, operationId: options?.operationId });
   }
 
+  planBatches(requests: readonly FileSpan[], budget?: ReadBudget, options?: ReadOptions): Promise<ReadBatch[]> {
+    return this.call({ action: "planBatches", requests, budget, operationId: options?.operationId }, options?.signal);
+  }
+
   readMany(path: string, ranges: readonly Span[], options?: ReadOptions): Promise<Uint8Array<ArrayBuffer>[]> {
     return this.call({ action: "read", path, ranges, operationId: options?.operationId }, options?.signal);
   }
@@ -217,6 +222,7 @@ export function serve(port: Pick<MessagePort, "postMessage" | "addEventListener"
       }
       if (!manifest) throw new ManifestError("closed", "read");
       if (request.action === "files") return send({ value: [...manifest.files(request.query)] });
+      if (request.action === "planBatches") return send({ value: manifest.planBatches(request.requests, request.budget) });
       if (!("path" in request)) return;
       const file = manifest.openFile(request.path);
       const options = { signal, operationId: route };

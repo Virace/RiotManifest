@@ -26,6 +26,8 @@ async function readHeader(rawManifest, bundlesUrl, path) {
 
 使用打包器时保留动态导入及相对 `import.meta.url` 的 Wasm 和 Worker 资源。Worker 入口为 `riotmanifest/worker`，Wasm 可通过 `riotmanifest/rman.wasm` 单独引用。
 
+从 3.2.0 起，可用 `file.planBatches(ranges, { maxExpandedBytes: 8n << 20n })` [按预算分批](https://github.com/Virace/RiotManifest/blob/main/docs/web.md#按预算分批)。按每批的 `start`、`end` 切片并调用 `readMany`，消费完再取下一批。跨文件请求可用 `manifest.planBatches` 或 `await worker.planBatches`。需要将邻近的压缩分片合并为一次请求时，打开清单时可指定 `readGapBytes`，默认 0。
+
 默认每个 Bundle 区间只请求一次。临时网络故障需要自动恢复时，可将示例中的打开调用改为下列写法。`ManifestWorker.open` 也接受相同的 `retry` 配置。调用 `file.readAt(0n, 12n, { signal })` 时可以通过 `AbortController` 取消自己的等待。
 
 ```js

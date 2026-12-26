@@ -1,4 +1,6 @@
-import { Core, type FileInfo, type ReadPlan, type Span, type WasmSource } from "./core.js";
+import {
+  Core, type FileInfo, type FileSpan, type ReadBatch, type ReadBudget, type ReadPlan, type Span, type WasmSource,
+} from "./core.js";
 import { cancellable, diagnostics, failure, ManifestError, operationId, type Context } from "./events.js";
 import { Reader, type ReadOptions, type ReaderOptions, type Stats } from "./reader.js";
 import { checkRead } from "./source.js";
@@ -6,7 +8,7 @@ import { checkRead } from "./source.js";
 export { ManifestError } from "./events.js";
 export { fetchBundles, localBundles } from "./source.js";
 export type { Decoder, Zstd } from "./codec.js";
-export type { Chunk, FileInfo, Part, ReadPlan, Span, Transfer, WasmSource } from "./core.js";
+export type { Chunk, FileInfo, FileSpan, Part, ReadBatch, ReadBudget, ReadPlan, Span, Transfer, WasmSource } from "./core.js";
 export type { Context, Diagnostic, FailureContext, Listeners, Progress } from "./events.js";
 export type { ReadOptions, ReaderOptions, Stats } from "./reader.js";
 export type { RetryCode, RetryOptions } from "./retry.js";
@@ -43,6 +45,7 @@ export interface RangeFile {
   readonly size: bigint;
   /** 只生成计划，不会触发网络或读取 Bundle。 */
   plan(ranges: readonly Span[], options?: Pick<ReadOptions, "operationId">): ReadPlan;
+  planBatches(ranges: readonly Span[], budget?: ReadBudget): ReadBatch[];
   readAt(offset: bigint, length: bigint, options?: ReadOptions): Promise<Uint8Array<ArrayBuffer>>;
   readMany(ranges: readonly Span[], options?: ReadOptions): Promise<Uint8Array<ArrayBuffer>[]>;
   prefetch(ranges: readonly Span[], options?: ReadOptions): Promise<void>;
@@ -158,6 +161,25 @@ export class Manifest {
     }
   }
 
+  /** 按请求顺序跨文件分批，保留重复请求的位置。只查当前清单，不读取 Bundle。 */
+  planBatches(requests: readonly FileSpan[], budget?: ReadBudget): ReadBatch[] {
+    return this.#query((core) => {
+      // 路径查询也使用 Wasm 输入缓冲区，须先完成全部查询再写入区间。
+      const files = new Map<string, number>();
+      const indices = requests.map(({ path }) => {
+        let index = files.get(path);
+        if (index === undefined) {
+          if (typeof path !== "string") throw new ManifestError("file_not_found", "plan");
+          index = core.lookup(path);
+          if (index < 0) throw new ManifestError("file_not_found", "plan");
+          files.set(path, index);
+        }
+        return index;
+      });
+      return core.planBatches(indices, requests, budget);
+    });
+  }
+
   openFile(name: string): RangeFile {
     return this.#query((core) => {
       const index = core.lookup(name);
@@ -235,6 +257,16 @@ class FileSource implements RangeFile {
     const compressedBytes = chunks.reduce((sum, chunk) => sum + chunk.compressedSize, 0n);
     const transferBytes = transfers.reduce((sum, transfer) => sum + transfer.length, 0n);
     return { hashType, parts, transfers, compressedBytes, transferBytes };
+  }
+
+  planBatches(ranges: readonly Span[], budget?: ReadBudget): ReadBatch[] {
+    const context = this.context(ranges);
+    const { core } = this.current(context);
+    try {
+      return core.planBatches(this.index, ranges, budget);
+    } catch (cause) {
+      throw failure(cause, context, "plan_failed", "plan");
+    }
   }
 
   private async read(ranges: readonly Span[], prefetch: boolean, options?: ReadOptions) {

@@ -1,6 +1,6 @@
-# RiotManifest 3.0 API 参考
+# RiotManifest 3.1 API 参考
 
-以下为 Python 接口。浏览器的 TypeScript、异步续读和 Worker 用法见 [Web 包](web.md)。模块根导出 `Manifest`、`File`、`Bundle`、`Chunk`、`Plan`、`Part`、`FileSource`、`ReaderStats`、`ManifestError`、`DownloadBatchError`、`BundleJobFailure`、`DownloadProgress` 和 `diff_manifests`。应用无需直接调用 `_native`。
+以下为 Python 接口。浏览器的 TypeScript、异步续读和 Worker 用法见 [Web 包](web.md)。模块根导出 `Manifest`、`File`、`Bundle`、`Chunk`、`Plan`、`Part`、`ReadBatch`、`FileSource`、`ReaderStats`、`ManifestError`、`DownloadBatchError`、`BundleJobFailure`、`DownloadProgress` 和 `diff_manifests`。应用无需直接调用 `_native`。
 
 ## 清单与文件
 
@@ -20,7 +20,7 @@ Manifest(
 | `bundle_urls` | 互为镜像的 Bundle 目录 URL 序列，默认 Riot 公共 CDN |
 | `range_source` | 本地 Bundle 目录，或同步函数 `(bundle_id: int, offset: int, length: int) -> bytes`，优先于网络 |
 | `cache_bytes` | 每份清单已验证的随机读缓存预算，单位为展开字节。0 关闭保留缓存 |
-| `read_gap_bytes` | [单次按需读取的间隙总预算](reader.md#合并小间隙)，整数 0 到 32768 字节。默认 0 只合并紧邻分片。PyPI 3.0.1 尚无此选项 |
+| `read_gap_bytes` | [单次按需读取的间隙总预算](reader.md#合并小间隙)，整数 0 到 32768 字节。默认 0 只合并紧邻分片 |
 | `concurrency`、`max_retries`、`timeout` | 并发上限、首次之后的重试次数和秒级请求超时配置 |
 | `gap_tolerance`、`max_ranges_per_request` | 批量请求可合并的压缩间隙字节数、每次最大段数 |
 | `full_bundle_threshold` | 批量整包策略阈值，取值为 (0, 1]，默认禁用 |
@@ -47,6 +47,16 @@ Manifest(
 ## 规划与区间读取
 
 `file.plan(ranges) -> Plan` 接受任意可迭代的 `(offset, length)` 整数对。合法零长度区间无片段。`Plan.hash_type` 为验证算法，`parts` 为按请求顺序排列的 `Part` 元组，`transfer_bytes` 为冷缓存下去重后的目标分片压缩量，不含间隙和重试。一个 `Part` 指定请求序号 `request`、分片内展开偏移 `offset`、长度 `length`、结果内偏移 `output` 和物理 `chunk`。
+
+`file.plan_batches(ranges, *, max_logical_bytes=None, max_expanded_bytes=None, max_compressed_bytes=None)` 返回 `tuple[ReadBatch, ...]`。`m.plan_batches(requests, ...)` 使用相同的关键字参数，输入改为 `(File 或路径, offset, length)` 三元组。预算为无符号 64 位整数，`None` 表示不限制该维度。见[按预算分批](reader.md#按预算分批)。
+
+| `ReadBatch` 字段 | 含义 |
+| --- | --- |
+| `start`、`end` | 原请求序列的起始下标和排他结束下标 |
+| `logical_bytes` | 批内所有请求的长度之和，重复请求分别计算 |
+| `expanded_bytes`、`compressed_bytes` | 批内跨文件去重后的完整分片展开量和压缩量 |
+| `transfer_bytes` | 冷缓存下含间隙的预计传输量，不含重试。旧接口 `Plan.transfer_bytes` 对应这里的 `compressed_bytes` |
+| `oversized` | 单个请求就超过任一预算时为 `True`，该请求独占一批 |
 
 `m.open(file)` 或 `file.open()` 返回可定位的只读 `FileSource`。所有区间均为左闭右开。见[流与窗口示例](reader.md)。
 

@@ -184,6 +184,12 @@ class Reader:
         """
         return FileSource(self, file)
 
+    def _plan_batches(
+        self, index: _native.Index, requests: Sequence[tuple[int, int, int]], budget: tuple[int, int, int]
+    ) -> list[_native._Batch]:
+        """沿用当前读取器的物理分段限制，不查询缓存或创建在途任务."""
+        return index.plan_batches(requests, budget, self._gap_bytes, _MAX_DECODED_BATCH)
+
     def close(self) -> None:
         """使所有窗口失效，唤醒等待者，丢弃未开始的请求和已缓存正文."""
         with self._lock:

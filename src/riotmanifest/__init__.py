@@ -7,7 +7,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 from riotmanifest.errors import ManifestError
-from riotmanifest.manifest import Bundle, Chunk, File, Manifest, Part, Plan
+from riotmanifest.manifest import Bundle, Chunk, File, Manifest, Part, Plan, ReadBatch
 from riotmanifest.reader import FileSource, ReaderStats
 
 if TYPE_CHECKING:
@@ -28,6 +28,7 @@ __all__ = [
     "ManifestError",
     "Part",
     "Plan",
+    "ReadBatch",
     "ReaderStats",
     "diff_manifests",
 ]

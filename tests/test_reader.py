@@ -12,7 +12,31 @@ from threading import Event, Thread
 import pytest
 from rman_sample import build_manifest, reference_id
 
-from riotmanifest import Manifest, ManifestError
+from riotmanifest import Manifest, ManifestError, ReadBatch
+
+
+def test_batch_costs_preserve_requests_and_deduplicate_across_files() -> None:
+    a, b, c, d = (bytes([value]) * 4096 for value in range(4))
+    raw, bundles = build_manifest({"map": [a, b, c, d], "other": [a, a]}, chunks_per_bundle=1)
+    # 每个 Bundle 只有一个分片，压缩成本直接取输入长度，避免绑定 Zstd 版本。
+    ca, cb, cc, cd = map(len, bundles.values())
+    ranges = [(0, 1024), (512, 512), (4096, 1024), (8192, 1024)]
+    with Manifest(raw, range_source=lambda *_: pytest.fail("规划不应读取 Bundle")) as manifest:
+        file = manifest.files["map"]
+        assert file.plan_batches(ranges, max_logical_bytes=16384, max_expanded_bytes=8192) == (
+            ReadBatch(0, 3, 2560, 8192, ca + cb, ca + cb, False),
+            ReadBatch(3, 4, 1024, 4096, cc, cc, False),
+        )
+        assert file.plan_batches([(0, 12288), (12288, 1024)], max_expanded_bytes=8192) == (
+            ReadBatch(0, 1, 12288, 12288, ca + cb + cc, ca + cb + cc, True),
+            ReadBatch(1, 2, 1024, 4096, cd, cd, False),
+        )
+        requests = [(file, 0, 1), ("other", 4095, 2), (file, 0, 1), ("other", 8192, 0)]
+        assert manifest.plan_batches(requests, max_expanded_bytes=4096) == (ReadBatch(0, 4, 4, 4096, ca, ca, False),)
+        assert file.plan_batches([]) == ()
+        with pytest.raises(ManifestError) as error:
+            file.plan_batches([*ranges, (16384, 1)], max_logical_bytes=0)
+        assert (error.value.stage, error.value.code) == ("plan", "out_of_bounds")
 
 
 def test_overlapping_reads_and_borrowed_windows() -> None:

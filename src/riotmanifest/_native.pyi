@@ -10,6 +10,7 @@ CORE_VERSION: Final[str]
 _Chunk = tuple[int, int, int, int, int]
 _File = tuple[str, int, int, str | None, list[str], int | None, int, int]
 _Part = tuple[int, int, int, int, _Chunk]
+_Batch = tuple[int, int, int, int, int, int, bool]
 _Pair = tuple[int | None, int | None]
 _Change = tuple[list[str], bool, str | None, str | None]
 
@@ -28,6 +29,9 @@ class Index:
     def chunk(self, index: int, reference: bool) -> _Chunk: ...
     def locations(self, id: int) -> list[_Chunk]: ...
     def plan(self, file: int, ranges: Sequence[tuple[int, int]]) -> tuple[int, list[_Part]]: ...
+    def plan_batches(
+        self, requests: Sequence[tuple[int, int, int]], budget: tuple[int, int, int], gap_bytes: int, max_expanded: int
+    ) -> list[_Batch]: ...
 
 class VerifyProgress:
     @property
