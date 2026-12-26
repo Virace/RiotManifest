@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -18,11 +17,10 @@ from riotmanifest.downloader.progress import Diagnostics
 from riotmanifest.downloader.staging import run_blocking
 from riotmanifest.errors import ManifestError
 from riotmanifest.reader import RangeSource, read_source, validate_response
+from riotmanifest.reader._ranges import PART_OVERHEAD, parse_multipart
 
 # 限制无 Content-Length 响应的额外开销。Bundle 尾部可能包含索引和签名。
-_PART_OVERHEAD = 16 << 10
 _FOOTER_ALLOWANCE = 1 << 20
-_RANGE = re.compile(r"bytes ([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20}|\*)", re.I)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,86 +110,6 @@ def dynamic_request_timeout(
     )
 
 
-def _part_range(header: bytes) -> tuple[int, int, str]:
-    """解析单段的实际起止和声明的总长，拒绝重复头、压缩编码和错误长度."""
-    headers: dict[str, str] = {}
-    for line in header.split(b"\r\n"):
-        key, colon, value = line.partition(b":")
-        name = key.strip().lower().decode("latin-1")
-        if not colon or name in headers:
-            raise ManifestError("range_mismatch", "fetch", retryable=True, reason="part_header")
-        headers[name] = value.decode("latin-1").strip()
-    match = _RANGE.fullmatch(headers.get("content-range", ""))
-    if match is None:
-        raise ManifestError("range_mismatch", "fetch", retryable=True, reason="missing_content_range")
-    start, stop = int(match[1]), int(match[2]) + 1
-    if start >= stop:
-        raise ManifestError("range_mismatch", "fetch", retryable=True, reason="part_bounds")
-    validate_response(206, headers, start, stop - start)
-    return start, stop, match[3]
-
-
-def parse_multipart(body: bytes, content_type: str, ranges: list[tuple[int, int]]) -> list[bytes]:
-    """校验 multipart 各段并按请求顺序还原载荷.
-
-    Args:
-        body: 完整响应正文，已在读取时限制总长度。
-        content_type: 含 boundary 参数的 Content-Type。
-        ranges: 原始压缩区间。
-
-    Returns:
-        与请求区间逐一对应的压缩字节。
-
-    Raises:
-        ManifestError: 分隔无效、段缺失、范围错误或长度不符。
-    """
-    mime = aiohttp.helpers.parse_mimetype(content_type)
-    boundary = mime.parameters.get("boundary", "")
-    if (
-        mime.type != "multipart"
-        or mime.subtype != "byteranges"
-        or not re.fullmatch(r"[\x20-\x7e]{1,70}", boundary)
-    ):
-        raise ManifestError("invalid_multipart", "fetch", retryable=True, reason="boundary")
-    marker = b"--" + boundary.encode("ascii")
-    needed = set(ranges)
-    parts: dict[tuple[int, int], bytes] = {}
-    total: str | None = None
-    cursor = 2 if body.startswith(b"\r\n") else 0
-    while body.startswith(marker, cursor):
-        cursor += len(marker)
-        if body.startswith(b"--", cursor):
-            if len(parts) != len(ranges):
-                raise ManifestError(
-                    "range_mismatch",
-                    "fetch",
-                    retryable=True,
-                    expected=len(ranges),
-                    actual=len(parts),
-                )
-            return [parts[key] for key in ranges]
-        if not body.startswith(b"\r\n", cursor):
-            break
-        cursor += 2
-        end = body.find(b"\r\n\r\n", cursor, cursor + _PART_OVERHEAD)
-        if end < 0:
-            break
-        start, stop, size = _part_range(body[cursor:end])
-        key = (start, stop)
-        if key not in needed or key in parts or (total is not None and size != total):
-            raise ManifestError("range_mismatch", "fetch", retryable=True, reason="unexpected_part")
-        total = size
-
-        # 分片正文是二进制数据，恰好包含分隔符字节时仍应按区间长度读取。
-        cursor = end + 4
-        next_part = cursor + (stop - start)
-        if not body.startswith(b"\r\n", next_part):
-            break
-        parts[key] = body[cursor:next_part]
-        cursor = next_part + 2
-    raise ManifestError("invalid_multipart", "fetch", retryable=True, reason="framing")
-
-
 async def _body(response: aiohttp.ClientResponse, limit: int, transfer: Transfer) -> bytes:
     """从流中取有限字节，含 chunked 响应，超长时不再消费剩余正文."""
     length = response.content_length
@@ -268,7 +186,7 @@ async def _request(
             return [payload]
         content_type = response.headers.get("Content-Type", "")
         if content_type.lower().startswith("multipart/"):
-            limit = expected + (len(ranges) + 1) * _PART_OVERHEAD
+            limit = expected + (len(ranges) + 1) * PART_OVERHEAD
             body = await _body(response, limit, transfer)
             return parse_multipart(body, content_type, ranges)
         if len(ranges) != 1:

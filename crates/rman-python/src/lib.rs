@@ -330,6 +330,13 @@ fn transfer_ends(chunks: Vec<ChunkInfo>, gap_bytes: u32, max_expanded: u64) -> V
 }
 
 #[pyfunction]
+fn verify_chunk(py: Python<'_>, chunk: ChunkInfo, hash_type: u8, data: &[u8]) -> PyResult<()> {
+    let (chunk, bundle_id) = unpack_chunk(chunk);
+    py.detach(|| rman_native::verify_chunk(&chunk, hash_type, data))
+        .map_err(|error| to_py_error(error.at_bundle(bundle_id)))
+}
+
+#[pyfunction]
 fn restore<'py>(
     py: Python<'py>,
     chunk: ChunkInfo,
@@ -391,6 +398,7 @@ fn check_file(py: Python<'_>, path: PathBuf, sizes: &[u8], hash_type: u8, digest
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Index>()?;
     module.add_function(wrap_pyfunction!(transfer_ends, module)?)?;
+    module.add_function(wrap_pyfunction!(verify_chunk, module)?)?;
     module.add_function(wrap_pyfunction!(restore, module)?)?;
     module.add_function(wrap_pyfunction!(restore_many, module)?)?;
     module.add_function(wrap_pyfunction!(hash_bytes, module)?)?;

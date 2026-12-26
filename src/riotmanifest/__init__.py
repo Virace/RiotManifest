@@ -7,8 +7,8 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 from riotmanifest.errors import ManifestError
-from riotmanifest.manifest import Bundle, Chunk, File, Manifest, Part, Plan, ReadBatch
-from riotmanifest.reader import FileSource, ReaderStats
+from riotmanifest.manifest import Bundle, Chunk, File, Manifest, Part, Plan, ReadBatch, verify_chunk
+from riotmanifest.reader import ChunkKey, ChunkStore, FileSource, MultiRangeSource, ReaderStats
 
 if TYPE_CHECKING:
     from riotmanifest.diff import diff_manifests
@@ -20,17 +20,21 @@ __all__ = [
     "Bundle",
     "BundleJobFailure",
     "Chunk",
+    "ChunkKey",
+    "ChunkStore",
     "DownloadBatchError",
     "DownloadProgress",
     "File",
     "FileSource",
     "Manifest",
     "ManifestError",
+    "MultiRangeSource",
     "Part",
     "Plan",
     "ReadBatch",
     "ReaderStats",
     "diff_manifests",
+    "verify_chunk",
 ]
 
 
