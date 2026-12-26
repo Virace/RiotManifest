@@ -31,14 +31,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
-          python-version: "3.12"
+          version: "0.14.0"
+          enable-cache: false
 
       - name: Verify release tag, main ancestry and project version
         id: version
         env:
           TAG_NAME: ${{ github.event.release.tag_name || inputs.tag_name }}
+          UV_PYTHON_PREFERENCE: only-managed
         run: |
           # 允许手动发布预发布版，开发快照不能进入 PyPI。
           if [[ ! "$TAG_NAME" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?(\.post[0-9]+)?)$ ]]; then
@@ -50,7 +52,7 @@ jobs:
             echo "::error::Release tag commit is not on main"
             exit 1
           fi
-          version="$(git show "${commit}:pyproject.toml" | python -c \
+          version="$(git show "${commit}:pyproject.toml" | uv run --no-project --python 3.12 python -I -c \
             'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["project"]["version"])')"
           if [[ "$version" != "${TAG_NAME#v}" ]]; then
             echo "::error::Release tag does not match project.version"
