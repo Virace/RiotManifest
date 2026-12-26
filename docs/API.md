@@ -1,13 +1,14 @@
-# RiotManifest 3.1 API 参考
+# RiotManifest Python API 参考
 
-以下为 Python 接口。浏览器的 TypeScript、异步续读和 Worker 用法见 [Web 包](web.md)。模块根导出 `Manifest`、`File`、`Bundle`、`Chunk`、`Plan`、`Part`、`ReadBatch`、`FileSource`、`ReaderStats`、`ManifestError`、`DownloadBatchError`、`BundleJobFailure`、`DownloadProgress` 和 `diff_manifests`。应用无需直接调用 `_native`。
+以下为 Python `3.2.0.dev0` 源码接口。浏览器的 TypeScript、异步续读和 Worker 用法见 [Web 包](web.md)。模块根导出 `Manifest`、`File`、`Bundle`、`Chunk`、`Plan`、`Part`、`ReadBatch`、`FileSource`、`ReaderStats`、`ManifestError`、`DownloadBatchError`、`BundleJobFailure`、`DownloadProgress` 和 `diff_manifests`。开发版新增 `verify_chunk`、`ChunkKey`、`ChunkStore` 和 `MultiRangeSource`。应用无需直接调用 `_native`。
 
 ## 清单与文件
 
 ```python
 Manifest(
     source, *, expected_id=None, bundle_urls=None, range_source=None,
-    cache_bytes=64 << 20, read_gap_bytes=0, concurrency=16, max_retries=5, timeout=30.0,
+    chunk_store=None, cache_bytes=64 << 20, read_gap_bytes=0, read_max_ranges=1,
+    concurrency=16, max_retries=5, timeout=30.0,
     gap_tolerance=32 << 10, max_ranges_per_request=30,
     full_bundle_threshold=None, download_buffer_bytes=128 << 20, resolver=None,
 )
@@ -19,8 +20,10 @@ Manifest(
 | `expected_id` | 要求头部匹配的无符号 64 位整数。十六进制字符串先用 `int(value, 16)` 转换 |
 | `bundle_urls` | 互为镜像的 Bundle 目录 URL 序列，默认 Riot 公共 CDN |
 | `range_source` | 本地 Bundle 目录，或同步函数 `(bundle_id: int, offset: int, length: int) -> bytes`，优先于网络 |
-| `cache_bytes` | 每份清单已验证的随机读缓存预算，单位为展开字节。0 关闭保留缓存 |
+| `chunk_store` | 可选 [ChunkStore](reader.md#校验和复用展开分片)，提供同步 `get(key)` 与 `put(key, data)`，由调用方持有 |
+| `cache_bytes` | 每份清单已验证的随机读缓存预算，单位为展开字节。0 仅关闭内存保留缓存 |
 | `read_gap_bytes` | [单次按需读取的间隙总预算](reader.md#合并小间隙)，整数 0 到 32768 字节。默认 0 只合并紧邻分片 |
+| `read_max_ranges` | [一次按需请求的段数上限](reader.md#同一-bundle-的多段请求)，整数 1 到 32。默认 1，内置 HTTP 和 `MultiRangeSource` 可启用多段 |
 | `concurrency`、`max_retries`、`timeout` | 并发上限、首次之后的重试次数和秒级请求超时配置 |
 | `gap_tolerance`、`max_ranges_per_request` | 批量请求可合并的压缩间隙字节数、每次最大段数 |
 | `full_bundle_threshold` | 批量整包策略阈值，取值为 (0, 1]，默认禁用 |
@@ -43,6 +46,8 @@ Manifest(
 | `file.chunks`、`file.chunk_count` | 按逻辑位置保留重复的分片序列与引用数 |
 | `bundle.id`、`size`、`chunks` | Bundle ID、压缩数据区字节数、物理记录序列 |
 | `chunk.id`、`bundle_id`、`offset`、`compressed_size`、`size` | 内容标识、物理归属、压缩偏移、压缩长度、展开长度 |
+
+`verify_chunk(chunk: Chunk, hash_type: int, data: bytes) -> None` 校验单个完整展开分片，不触发 I/O。使用目标文件的 `file.hash_type` 和 `file.chunks[i]`。失败时抛出 `ManifestError`，可按 `parameters/unsupported_hash`、`verify/size_mismatch` 和 `verify/hash_mismatch` 区分原因。见[独立校验示例](reader.md#校验和复用展开分片)。
 
 ## 规划与区间读取
 
@@ -69,7 +74,7 @@ Manifest(
 | `window(offset, length)` | 共享底层源的子流。子流偏移从 0 开始，关闭子流不影响父流 |
 | `version` | `(manifest_id, file_index, origin, size)`，起点相对完整文件。窗口、任一父源或清单关闭后取值抛出 `ManifestError`，阶段为 `read`，错误码为 `closed` |
 | `name`、`size`、`read`、`readinto`、`seek`、`tell`、`close` | 流的逻辑文件名、窗口大小与标准二进制文件操作 |
-| `m.stats` | [`ReaderStats`](reader.md#读量与错误)，含 `requests`、`retries`、`logical_bytes`、`useful_bytes`、`transferred_bytes`、`decoded_bytes`、`cache_bytes`、`cache_hits`、`shared_hits`。清单下载和批量下载另计 |
+| `m.stats` | [`ReaderStats`](reader.md#读量与错误)，含 `requests`、`retries`、`logical_bytes`、`useful_bytes`、`transferred_bytes`、`decoded_bytes`、`cache_bytes`、`cache_hits`、`shared_hits`、`store_hits`、`store_errors`。清单下载和批量下载另计 |
 
 ## 批量下载
 
@@ -118,10 +123,12 @@ results = await sync_many([target], mode=SyncMode.VERIFY_ONLY)
 | 模块 | 公开入口 | 参考 |
 | --- | --- | --- |
 | `riotmanifest.diff` | `diff_manifests` 返回 `ManifestDiffReport`，含摘要、各状态条目和推测移动 | [文件差异](diff.md#diff_manifests) |
-| `riotmanifest.game` | `LeagueManifestResolver`、`LeagueManifestInspector`、`ManifestRef`、`VersionInfo`、`ResolvedManifestPair`、`ResolvedVersion`、`VersionMatchMode`、`VersionDisplayMode` | [区域和版本](game.md) |
+| `riotmanifest.game` | `LeagueManifestResolver`、`LeagueManifestInspector`、`ManifestInspection`、`ManifestRef`、`VersionInfo`、`ResolvedManifestPair`、`ResolvedVersion`、`VersionMatchMode`、`VersionDisplayMode` | [区域和版本](game.md) |
 | `riotmanifest.edge` | `EdgeSelector.for_manifest(manifest)` 提供可注入的解析器 | [优选节点](edge.md)，需 `edge` |
 
 `ManifestRef.open(*, expected_id=None, **manifest_options) -> Manifest` 直接打开引用中的路径或 URL，沿用引用的清单 ID。调用方负责关闭返回的清单，见[按区域发现清单](game.md#按区域发现清单)。
+
+`LeagueManifestInspector().inspect_open(manifest, *, read_at=None) -> ManifestInspection` [借用已有清单](game.md#复用已打开的清单)，返回 `artifact_group`、`manifest_id` 与 `version`。可选同步回调为 `read_at(file: File, offset: int, length: int) -> bytes`。
 
 `diff_manifests` 支持 `target_files=None` 不限路径、空集合不选和单字符串单项。跨算法跳过比较的文件可通过 `chunk_compare_skip_reason` 识别，默认保留 `unverified` 分组。结果只包含文件差异，不持有打开的清单。同次配对和读取 LCU 见 [open_pair_with_lcu](game.md#按区域发现清单)。要读取 WAD 条目或回填 BIN 路径，参见[调用方示例](extractor.md)。
 

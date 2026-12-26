@@ -13,6 +13,8 @@ RiotManifest 用于查询 Riot 的 RMAN 2.0 / 2.1 清单。可以按偏移读一
 
 使用 CPython 3.11 或更高版本，执行 `python -m pip install "riotmanifest==3.1.0"`。需要节点优选时安装 `riotmanifest[edge]==3.1.0`。使用兼容 wheel 无需本机编译。从源码构建需安装 Rust stable、平台 C/C++ 编译工具和 uv，在仓库根目录执行 `uv sync --locked`。
 
+当前源码为 Python `3.2.0.dev0`。使用[单片校验与跨清单存储](docs/reader.md#校验和复用展开分片)、[按需多段请求](docs/reader.md#同一-bundle-的多段请求)或[从已打开的清单读取版本](docs/game.md#复用已打开的清单)时，请用这份源码或由它构建的 wheel。PyPI 的 3.1.0 尚无这些接口。
+
 ```python
 from riotmanifest import Manifest
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import plistlib
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -13,6 +13,7 @@ from typing import Any
 from xml.parsers.expat import ExpatError
 
 from riotmanifest.diagnostics import emit, operation_id
+from riotmanifest.errors import ManifestError
 from riotmanifest.game.metadata import (
     expected_manifest_id,
     extract_manifest_id,
@@ -20,10 +21,11 @@ from riotmanifest.game.metadata import (
     fetch_lcu_data,
     version_key,
 )
-from riotmanifest.manifest import Manifest
+from riotmanifest.manifest import File, Manifest
 
 LCU_EXE_PATH = "LeagueClient.exe"
 LCU_MACOS_INFO_PLIST_PATH = "Contents/LoL/LeagueClient.app/Contents/Info.plist"
+_ReadAt = Callable[[File, int, int], bytes]
 _VERSION_SCAN_WINDOW = 1024 * 1024
 _VERSION_LABEL_WINDOW = 512
 WINDOWS_VERSION_PATTERN = re.compile(rb"(?:[0-9]\x00)+(?:\.\x00(?:[0-9]\x00)+){3}")
@@ -280,6 +282,25 @@ def _select_highest_game_candidate(candidates: list[ManifestRef]) -> ManifestRef
     )
 
 
+def _version_bytes(file: File, read_at: _ReadAt | None, offset: int = 0, length: int | None = None) -> bytes:
+    """按当前文件的逻辑坐标读取版本载体，不接管应用的窗口或取消控制."""
+    size = file.size if length is None else length
+    if read_at is None:
+        with file.open() as source:
+            return source.read_at(offset, size)
+    file.manifest._require_open()
+    context = {"manifest_id": file.manifest.manifest_id, "file_index": file.index}
+    if file.link:
+        raise ManifestError("invalid_file", "read", **context)
+    data = read_at(file, offset, size)
+    file.manifest._require_open()
+    if not isinstance(data, bytes):
+        raise ManifestError("source_error", "read", reason="invalid_result", **context)
+    if len(data) != size:
+        raise ManifestError("short_read", "read", expected=size, actual=len(data), logical_offset=offset, **context)
+    return data
+
+
 class _LcuVersionResolver:
     """从 LCU manifest 中提取真实客户端版本."""
 
@@ -309,38 +330,38 @@ class _LcuVersionResolver:
         self._cache[manifest_url] = version
         return version
 
-    def _resolve_from_manifest(self, manifest: Manifest) -> VersionInfo:
+    def _resolve_from_manifest(self, manifest: Manifest, read_at: _ReadAt | None = None) -> VersionInfo:
         """优先读 Windows 版本，其次读 macOS 属性表；仅有补丁提示时拒绝推测 build."""
         if LCU_EXE_PATH in manifest.files:
-            return self._read_windows_version(manifest, LCU_EXE_PATH)
+            return self._read_windows_version(manifest, LCU_EXE_PATH, read_at)
 
         if LCU_MACOS_INFO_PLIST_PATH in manifest.files:
-            with manifest.open(LCU_MACOS_INFO_PLIST_PATH) as source:
-                return _build_lcu_version_info(self._extract_macos_version(source.read()))
+            payload = _version_bytes(manifest.files[LCU_MACOS_INFO_PLIST_PATH], read_at)
+            return _build_lcu_version_info(self._extract_macos_version(payload))
 
-        patch_version = self._extract_patch_version_hint(manifest)
+        patch_version = self._extract_patch_version_hint(manifest, read_at)
         if patch_version is not None:
             raise LcuVersionUnavailableError(
                 f"清单 {manifest.manifest_id:016X} 只能解析到补丁版本 {patch_version}，无法得到精确 LCU build"
             )
         raise LcuVersionUnavailableError(f"清单 {manifest.manifest_id:016X} 中不存在可用的 LCU 版本载体")
 
-    def _read_windows_version(self, manifest: Manifest, name: str) -> VersionInfo:
+    def _read_windows_version(self, manifest: Manifest, name: str, read_at: _ReadAt | None = None) -> VersionInfo:
         """从 PE 尾部向前搜索版本，保留相邻窗口间可能被截断的标签和值."""
-        with manifest.open(name) as source:
-            end = source.size
-            overlap = b""
-            # 常见版本资源靠近文件尾；只要找到精确版本就无需再取剩余分片。
-            while end:
-                start = max(0, end - _VERSION_SCAN_WINDOW)
-                window = source.read_at(start, end - start) + overlap
-                try:
-                    version = self._extract_windows_version(window)
-                except LcuVersionUnavailableError:
-                    overlap = window[:_VERSION_LABEL_WINDOW]
-                    end = start
-                else:
-                    return _build_lcu_version_info(version)
+        file = manifest.files[name]
+        end = file.size
+        overlap = b""
+        # 常见版本资源靠近文件尾，只要找到精确版本就无需再取剩余分片。
+        while end:
+            start = max(0, end - _VERSION_SCAN_WINDOW)
+            window = _version_bytes(file, read_at, start, end - start) + overlap
+            try:
+                version = self._extract_windows_version(window)
+            except LcuVersionUnavailableError:
+                overlap = window[:_VERSION_LABEL_WINDOW]
+                end = start
+            else:
+                return _build_lcu_version_info(version)
         raise LcuVersionUnavailableError(f"清单 {manifest.manifest_id:016X} 的 {name} 缺少 FileVersion/ProductVersion")
 
     @staticmethod
@@ -378,12 +399,11 @@ class _LcuVersionResolver:
         raise LcuVersionUnavailableError("无法从 Info.plist 中提取客户端版本")
 
     @staticmethod
-    def _extract_patch_version_hint(manifest: Manifest) -> str | None:
+    def _extract_patch_version_hint(manifest: Manifest, read_at: _ReadAt | None = None) -> str | None:
         """从 system.yaml 读取仅供报错的补丁提示，绝不当作精确 build."""
         if "system.yaml" not in manifest.files:
             return None
-        with manifest.open("system.yaml") as source:
-            content = source.read().decode("utf-8", errors="ignore")
+        content = _version_bytes(manifest.files["system.yaml"], read_at).decode("utf-8", errors="ignore")
         match = SYSTEM_BRANCH_PATTERN.search(content)
         return match.group("patch") if match else None
 

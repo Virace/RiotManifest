@@ -15,6 +15,7 @@ from riotmanifest.game.factory import (
 )
 from riotmanifest.game.inspection import (
     LeagueManifestInspector,
+    ManifestInspection,
     ManifestInspectionError,
 )
 
@@ -24,6 +25,7 @@ __all__ = [
     "LeagueManifestError",
     "LeagueManifestResolver",
     "LeagueManifestInspector",
+    "ManifestInspection",
     "RegionConfigNotFoundError",
     "ManifestInspectionError",
     "ManifestRef",

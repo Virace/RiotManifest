@@ -96,6 +96,43 @@ print(pair.lcu.version.exe_version, pair.game.version.metadata_version)
 
 清单只记录文件索引。即使使用本地清单，提取版本也可能访问 Bundle。Windows 客户端从文件尾向前分窗口查找 UTF-16 的 `ProductVersion` 或 `FileVersion`，找到版本就停止，无需指定安装目录。`system.yaml` 的补丁号仅供诊断，无法替代精确 build。
 
+### 复用已打开的清单
+
+Python 开发版 `3.2.0.dev0` 支持 `inspect_open`。应用已经从上传的 RMAN 字节或指定 ID 打开清单时，直接传入它，版本读取沿用该清单的区间源、校验和缓存。调用后仍可继续读取普通文件。清单由应用关闭。
+
+```python
+from riotmanifest import Manifest
+from riotmanifest.game import LeagueManifestInspector
+
+
+def inspect_game(raw: bytes, source, path: str):
+    with Manifest(raw, range_source=source) as manifest:
+        result = LeagueManifestInspector().inspect_open(manifest)
+        if result.artifact_group != "game" or result.version is None:
+            raise ValueError("需要带精确版本的 GAME 清单")
+        with manifest.open(path) as stream:
+            return result.version.normalized_build, stream.read_at(0, 4)
+```
+
+`ManifestInspection` 只包含 `artifact_group`、16 位大写十六进制 `manifest_id` 和 `version`。检测 LCU 用同一入口。无特征时返回 `unknown` 和 `None`，载体损坏或读取失败会抛出异常。要保存可重新打开的路径或 URL 引用，使用上面的 `inspect_manifest`。
+
+需要复用应用持有的只读窗口或检查取消信号时，可提供同步回调。下面的 `streams` 由调用方持有，按文件名保存从本清单打开的完整 `FileSource`。只关闭临时窗口。
+
+```python
+def inspect_with_windows(manifest, streams, check_cancelled):
+    def read_at(file, offset, length):
+        check_cancelled()
+        source = streams[file.name]
+        if source.version != (manifest.manifest_id, file.index, 0, file.size):
+            raise ValueError("窗口与目标文件不符")
+        with source.window(offset, length) as window:
+            return window.read()
+
+    return LeagueManifestInspector().inspect_open(manifest, read_at=read_at)
+```
+
+回调接收目标 `File` 和文件内的偏移、长度，负责确保来源与内容已验证。返回值必须是等长的 `bytes`。短读或超长报 `read/short_read`，回调抛出的取消或读取错误原样传递，不改用默认来源重试。
+
 ### 处理失败
 
 区域和版本错误都继承自 `LeagueManifestError`。

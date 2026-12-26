@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import plistlib
 from pathlib import Path
 
 import pytest
 from rman_sample import build_manifest
 
-from riotmanifest import ManifestError
+from riotmanifest import File, ManifestError
 from riotmanifest.game import (
     ConsistentGameManifestNotFoundError,
     LeagueManifestInspector,
@@ -85,6 +86,65 @@ def test_inspect_manifest_prefers_content_metadata(monkeypatch: pytest.MonkeyPat
     assert manifest.version is not None
     assert manifest.version.normalized_build == "16.5.7511533"
     assert manifest.version.patch_version == "16.5"
+
+
+@pytest.mark.parametrize(
+    ("name", "payload", "group"),
+    [
+        ("content-metadata.json", b'{"version":"16.5.7511533+branch"}', "game"),
+        ("League of Legends.exe", "FileVersion\x0016.5.751.1533".encode("utf-16le"), "game"),
+        ("LeagueClient.exe", "ProductVersion\x0016.5.751.1533".encode("utf-16le"), "lcu"),
+        ("Contents/LoL/LeagueClient.app/Contents/Info.plist", plistlib.dumps({"CFBundleVersion": "16.5.751.1533"}), "lcu"),
+    ],
+)
+def test_inspect_open_keeps_source_cache_and_borrowed_window(name: str, payload: bytes, group: str) -> None:
+    pieces = [b"MZ", bytes((1 << 20) - len(payload)) + payload] if name.endswith(".exe") else [payload]
+    raw, bundles = build_manifest({name: pieces, "other": [b"ok"]}, chunks_per_bundle=1, manifest_id=17)
+    calls = []
+    inspector = LeagueManifestInspector()
+
+    def fetch(bundle, offset, length):
+        calls.append(bundle)
+        return bundles[bundle][offset : offset + length]
+
+    with Manifest(raw, range_source=fetch, bundle_urls=[]) as m, m.open(name) as source:
+        first = inspector.inspect_open(m)
+        assert (first.manifest_id, first.artifact_group) == ("0000000000000011", group)
+        assert first.version is not None and first.version.normalized_build == "16.5.7511533"
+        assert calls == [len(pieces)]
+        windows = []
+
+        def read_at(file: File, offset: int, length: int) -> bytes:
+            assert file.manifest is m and file.name == name
+            windows.append((offset, length))
+            with source.window(offset, length) as window:
+                return window.read()
+
+        assert inspector.inspect_open(m, read_at=read_at) == first
+        assert windows == ([(2, 1 << 20)] if name.endswith(".exe") else [(0, len(payload))])
+        assert calls == [len(pieces)]
+        assert source.tell() == 0
+        with m.open("other") as other:
+            assert other.read() == b"ok"
+    with pytest.raises(ManifestError, match="read/closed"):
+        inspector.inspect_open(m)
+
+
+def test_inspect_open_preserves_callback_failure_and_cancellation() -> None:
+    raw, _ = build_manifest({"content-metadata.json": [b"bad"]})
+    inspector = LeagueManifestInspector()
+
+    def cancel(*args) -> bytes:
+        raise asyncio.CancelledError
+
+    with Manifest(raw, range_source=lambda *_: pytest.fail("自定义读取失败不应另行回源")) as m:
+        with pytest.raises(asyncio.CancelledError):
+            inspector.inspect_open(m, read_at=cancel)
+        with pytest.raises(ManifestError, match="read/short_read"):
+            inspector.inspect_open(m, read_at=lambda *_: b"")
+        with pytest.raises(ManifestInspectionError, match="无法解析"):
+            inspector.inspect_open(m, read_at=lambda *_: b"bad")
+        assert not m.closed and m.stats.requests == 0
 
 
 def test_inspect_manifest_game_falls_back_to_exe(monkeypatch: pytest.MonkeyPatch) -> None:

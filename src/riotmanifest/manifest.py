@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from riotmanifest import _native
 from riotmanifest.diagnostics import emit, operation_id
 from riotmanifest.errors import ManifestError
-from riotmanifest.reader import FileSource, RangeSource, Reader, ReaderStats
+from riotmanifest.reader import ChunkStore, FileSource, RangeSource, Reader, ReaderStats
 from riotmanifest.utils.http_client import HttpClientError, http_get_bytes
 
 if TYPE_CHECKING:
@@ -91,6 +91,22 @@ def _limit(value: int | None) -> int:
     if type(value) is not int or not 0 <= value <= _MAX_U64:
         raise ValueError("分批预算必须是无符号 64 位整数")
     return value
+
+
+def verify_chunk(chunk: Chunk, hash_type: int, data: bytes) -> None:
+    """按目标清单校验单个完整的已展开分片，不读文件或访问网络.
+
+    Args:
+        chunk: 目标文件的分片，例如 file.chunks[0]。
+        hash_type: 目标文件的 file.hash_type 或读取计划的 plan.hash_type。
+        data: 该分片完整的展开字节。
+
+    Raises:
+        ManifestError: 算法不受支持、展开长度不符或内容 ID 不符。
+    """
+    if type(hash_type) is not int or not 0 <= hash_type <= 255:
+        raise ManifestError("unsupported_hash", "parameters", chunk_id=chunk.id, bundle_id=chunk.bundle_id)
+    _native.verify_chunk(chunk, hash_type, data)
 
 
 def restore(chunk: Chunk, hash_type: int, compressed: bytes) -> bytes:
@@ -322,8 +338,10 @@ class Manifest:
         expected_id: int | None = None,
         bundle_urls: Sequence[str] | None = None,
         range_source: RangeSource | None = None,
+        chunk_store: ChunkStore | None = None,
         cache_bytes: int = 64 << 20,
         read_gap_bytes: int = 0,
+        read_max_ranges: int = 1,
         concurrency: int = 16,
         max_retries: int = 5,
         timeout: float = 30.0,
@@ -340,8 +358,10 @@ class Manifest:
             expected_id: 固定的 64 位清单 ID。与头部不符时，在解压前拒绝输入。
             bundle_urls: 等价的 Bundle 镜像目录，默认使用 Riot 公共镜像。
             range_source: 本地 Bundle 目录或同步的 (bundle_id, offset, length) 读取函数。
+            chunk_store: 可跨清单共享的完整展开分片存储，仅用于按需读取。
             cache_bytes: 已验证的按需读取缓存上限，0 禁用。
             read_gap_bytes: 单次按需请求允许跨过的间隙总字节数，0 仅合并紧邻分片，上限 32 KiB。
+            read_max_ranges: 单次按需请求的段数上限，1 到 32。默认 1，仅多段来源和内置 HTTP 支持。
             concurrency: 请求并发上限。
             max_retries: 首次请求后的额外重试次数。
             timeout: 单次区间连接和读取超时秒数。
@@ -406,8 +426,10 @@ class Manifest:
             self,
             bundle_urls=self.bundle_urls,
             source=range_source,
+            chunk_store=chunk_store,
             cache_bytes=cache_bytes,
             read_gap_bytes=read_gap_bytes,
+            read_max_ranges=read_max_ranges,
             concurrency=concurrency,
             max_retries=max_retries,
             timeout=timeout,

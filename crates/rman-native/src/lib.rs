@@ -105,6 +105,13 @@ pub fn hash_bytes(data: &[u8], hash_type: u8) -> Result<u64> {
     }
 }
 
+/// 对本地已有的完整展开分片和刚解压的分片使用相同的内容判定。
+pub fn verify_chunk(chunk: &Chunk, hash_type: u8, data: &[u8]) -> Result<()> {
+    let context = |e: Error| e.at_chunk(chunk.id);
+    check_size(chunk.size, data.len(), Stage::Verify).map_err(context)?;
+    chunk.verify(hash_bytes(data, hash_type).map_err(context)?)
+}
+
 pub fn restore(chunk: &Chunk, hash_type: u8, compressed: &[u8]) -> Result<Vec<u8>> {
     let context = |e: Error| e.at_chunk(chunk.id);
     check_size(chunk.compressed_size, compressed.len(), Stage::Fetch).map_err(context)?;
@@ -112,7 +119,7 @@ pub fn restore(chunk: &Chunk, hash_type: u8, compressed: &[u8]) -> Result<Vec<u8
         return Err(context(Error::new(Code::LimitExceeded, Stage::Decompress)));
     }
     let bytes = decompress(compressed, chunk.size).map_err(context)?;
-    chunk.verify(hash_bytes(&bytes, hash_type).map_err(context)?)?;
+    verify_chunk(chunk, hash_type, &bytes)?;
     Ok(bytes)
 }
 

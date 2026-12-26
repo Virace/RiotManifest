@@ -2,23 +2,43 @@
 
 from __future__ import annotations
 
-import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable
 from os import PathLike
 from pathlib import Path
+from typing import Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 import urllib3
 
 from riotmanifest.errors import ManifestError
+from riotmanifest.reader._ranges import PART_OVERHEAD, multipart_type, parse_multipart, validate_response
 from riotmanifest.utils.http_client import DEFAULT_USER_AGENT
 
 RangeSource = Callable[[int, int, int], bytes] | str | PathLike[str]
+Regions = tuple[tuple[int, int], ...]
 
-_RANGE = re.compile(
-    r"bytes ([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20}|\*)",
-    re.IGNORECASE,
-)
+
+@runtime_checkable
+class MultiRangeSource(Protocol):
+    """同时支持单段和多段的同步区间源，两种入口均可能并发调用."""
+
+    def __call__(self, bundle_id: int, offset: int, length: int, /) -> bytes:
+        """按单段约定返回精确压缩字节."""
+        ...
+
+    def read_ranges(self, bundle_id: int, ranges: tuple[tuple[int, int], ...], /) -> Iterable[tuple[int, bytes]]:
+        """接收同包的 (偏移, 长度)，逐段返回 (偏移, 压缩字节)，可乱序."""
+        ...
+
+
+def _source_error(error: Exception) -> ManifestError:
+    """自定义源异常可能含签名 URL 或文件正文，只保留异常类型."""
+    return ManifestError(
+        "timeout" if isinstance(error, TimeoutError) else "source_error",
+        "fetch",
+        retryable=isinstance(error, OSError) and not isinstance(error, (FileNotFoundError, PermissionError)),
+        reason=type(error).__name__,
+    )
 
 
 def _exact(payload: bytes, length: int) -> bytes:
@@ -63,17 +83,8 @@ def read_source(source: RangeSource, bundle_id: int, offset: int, length: int) -
             with path.open("rb") as stream:
                 stream.seek(offset)
                 payload = stream.read(length)
-    except TimeoutError as error:
-        raise ManifestError("timeout", "fetch", retryable=True, reason=type(error).__name__, **context) from None
     except Exception as error:
-        # 自定义源抛出的文本可能包含签名 URL、本地路径或文件正文。
-        raise ManifestError(
-            "source_error",
-            "fetch",
-            retryable=isinstance(error, OSError) and not isinstance(error, (FileNotFoundError, PermissionError)),
-            reason=type(error).__name__,
-            **context,
-        ) from None
+        raise _source_error(error).with_context(**context) from None
     if not isinstance(payload, (bytes, bytearray, memoryview)):
         raise ManifestError("source_error", "fetch", reason="invalid_result", **context)
     try:
@@ -82,90 +93,67 @@ def read_source(source: RangeSource, bundle_id: int, offset: int, length: int) -
         raise error.with_context(**context) from None
 
 
-def validate_response(status: int, headers: Mapping[str, str], offset: int, length: int) -> None:
-    """在接收正文前校验单段 HTTP 响应.
-
-    Args:
-        status: HTTP 状态码。
-        headers: 未剥离 Content-Range 的响应头。
-        offset: 压缩区间的起点。
-        length: 请求字节数。
-
-    Raises:
-        ManifestError: 服务端忽略区间、返回错误范围或改变编码和长度。
-    """
-    if status != 206:
-        raise ManifestError(
-            "range_ignored" if status == 200 else "http_status",
-            "fetch",
-            retryable=status in {200, 408, 429} or status >= 500,
-            expected=206,
-            actual=status,
-        )
-
-    # 仅接受单个响应区间。重复的元数据即使首个值正确也不能说明整个响应可用。
-    fields: dict[str, str] = {}
-    for key, value in headers.items():
-        name = key.lower()
-        if name not in {"content-range", "content-length", "content-encoding"}:
-            continue
-        if name in fields:
-            raise ManifestError("range_mismatch", "fetch", retryable=True, reason="duplicate_header")
-        fields[name] = value.strip()
-    match = _RANGE.fullmatch(fields.get("content-range", ""))
-    if match is None or fields.get("content-encoding", "identity").lower() != "identity":
-        raise ManifestError("range_mismatch", "fetch", retryable=True, reason="invalid_header")
-
-    # HTTP 末位包含在范围内。总长度可以未知，已给出时必须容得下末位。
-    start, end = int(match[1]), int(match[2])
-    if start != offset or end != offset + length - 1:
-        raise ManifestError(
-            "range_mismatch",
-            "fetch",
-            retryable=True,
-            expected=offset if start != offset else offset + length - 1,
-            actual=start if start != offset else end,
-        )
-    if match[3] != "*" and int(match[3]) <= end:
-        raise ManifestError("range_mismatch", "fetch", retryable=True, reason="invalid_total")
-    if "content-length" in fields:
-        value = fields["content-length"]
-        declared = int(value) if re.fullmatch(r"[0-9]{1,20}", value) else None
-        if declared != length:
+def read_ranges(source: MultiRangeSource, bundle_id: int, regions: Regions) -> list[bytes]:
+    """核对响应偏移和长度，拒绝重复、缺失和额外段，按请求顺序返回."""
+    ranges = tuple((start, stop - start) for start, stop in regions)
+    lengths = dict(ranges)
+    parts: dict[int, bytes] = {}
+    received = 0
+    try:
+        results = iter(source.read_ranges(bundle_id, ranges))
+    except Exception as error:
+        raise _source_error(error) from None
+    while True:
+        try:
+            item = next(results)
+        except StopIteration:
+            break
+        except Exception as error:
+            raise _source_error(error).with_context(transferred_bytes=received) from None
+        if not isinstance(item, tuple) or len(item) != 2 or type(item[0]) is not int or type(item[1]) is not bytes:
+            raise ManifestError("source_error", "fetch", reason="invalid_result", transferred_bytes=received)
+        offset, data = item
+        received += len(data)
+        if offset not in lengths or offset in parts:
+            raise ManifestError("range_mismatch", "fetch", reason="unexpected_part", transferred_bytes=received)
+        if len(data) != lengths[offset]:
             raise ManifestError(
-                "short_read",
-                "fetch",
-                retryable=True,
-                expected=length,
-                actual=declared,
-                transferred_bytes=0,
+                "short_read", "fetch", retryable=True, expected=lengths[offset], actual=len(data),
+                compressed_offset=offset, transferred_bytes=received,
             )
+        parts[offset] = data
+    if len(parts) != len(ranges):
+        raise ManifestError(
+            "range_mismatch", "fetch", reason="missing_part", expected=len(ranges), actual=len(parts),
+            transferred_bytes=received,
+        )
+    return [parts[offset] for offset, _ in ranges]
 
 
 def fetch_remote(
     pool: urllib3.PoolManager,
     base_url: str,
     bundle_id: int,
-    offset: int,
-    length: int,
+    regions: Regions,
     timeout: float,
-) -> bytes:
-    """请求一个连续的压缩区间，错误只保留可公开的原因.
+) -> tuple[list[bytes], int]:
+    """请求一个或多个压缩区间，错误只保留可公开的原因.
 
     Args:
         pool: 当前清单的连接池。
         base_url: 选定镜像的 Bundle URL 前缀。
         bundle_id: 物理 Bundle 标识。
-        offset: 压缩区间起点。
-        length: 请求的压缩字节数。
+        regions: 左闭右开的压缩区间，按物理偏移排序。
         timeout: 连接和读取各自的超时秒数。
 
     Returns:
-        通过 HTTP 区间与长度检查的压缩字节。
+        按请求顺序排列的压缩字节及实际正文长度，后者含 multipart 开销。
 
     Raises:
         ManifestError: 请求失败、范围不匹配或响应体截断。
     """
+    length = sum(stop - start for start, stop in regions)
+    limit = length + (len(regions) + 1) * PART_OVERHEAD if len(regions) > 1 else length
     received: int | None = None
     try:
         parts = urlsplit(base_url)
@@ -176,7 +164,7 @@ def fetch_remote(
             headers={
                 "Accept-Encoding": "identity",
                 "User-Agent": DEFAULT_USER_AGENT,
-                "Range": f"bytes={offset}-{offset + length - 1}",
+                "Range": "bytes=" + ",".join(f"{start}-{stop - 1}" for start, stop in regions),
             },
             preload_content=False,
             decode_content=False,
@@ -186,15 +174,25 @@ def fetch_remote(
         )
         try:
             with response:
-                validate_response(response.status, response.headers, offset, length)
+                if len(regions) == 1:
+                    validate_response(response.status, response.headers, regions[0][0], length)
+                else:
+                    content_type = multipart_type(response.status, response.headers, limit)
                 # 无 Content-Length 的响应最多多读 1 字节即可判定超长。
                 try:
-                    return _exact(response.read(length + 1, decode_content=False), length)
+                    data = response.read(limit + 1, decode_content=False)
                 finally:
                     received = response.tell()
+                if len(regions) == 1:
+                    return [_exact(data, length)], len(data)
+                if len(data) > limit:
+                    raise ManifestError("short_read", "fetch", retryable=True, expected=limit, actual=len(data))
+                return parse_multipart(data, content_type, regions), len(data)
         finally:
             # 头部校验失败时先关闭，禁止 drain_conn 偷读完整 Bundle。
             response.release_conn()
+    except ManifestError as error:
+        raise error.with_context(transferred_bytes=received or 0) from None
     except (urllib3.exceptions.HTTPError, OSError, ValueError) as error:
         if isinstance(error, urllib3.exceptions.ProtocolError) and received is not None and received < length:
             raise ManifestError(
