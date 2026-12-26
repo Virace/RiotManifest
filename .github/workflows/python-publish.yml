@@ -31,14 +31,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
-          python-version: "3.12"
+          version: "0.14.0"
+          enable-cache: false
 
       - name: Verify release tag, main ancestry and project version
         id: version
         env:
           TAG_NAME: ${{ github.event.release.tag_name || inputs.tag_name }}
+          UV_PYTHON_PREFERENCE: only-managed
         run: |
           # 允许手动发布预发布版，开发快照不能进入 PyPI。
           if [[ ! "$TAG_NAME" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?(\.post[0-9]+)?)$ ]]; then
@@ -50,7 +52,7 @@ jobs:
             echo "::error::Release tag commit is not on main"
             exit 1
           fi
-          version="$(git show "${commit}:pyproject.toml" | python -c \
+          version="$(git show "${commit}:pyproject.toml" | uv run --no-project --python 3.12 python -I -c \
             'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["project"]["version"])')"
           if [[ "$version" != "${TAG_NAME#v}" ]]; then
             echo "::error::Release tag does not match project.version"
@@ -65,52 +67,8 @@ jobs:
     with:
       release_sha: ${{ needs.validate-release-source.outputs.sha }}
 
-  wheels:
-    name: Build and install on ${{ matrix.os }}
-    needs: [validate-release-source, verify]
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15-intel]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.validate-release-source.outputs.sha }}
-          persist-credentials: false
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      - name: Build native abi3 wheel
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          rust-toolchain: stable
-          manylinux: "2014"
-          args: --release --locked --out dist
-
-      - name: Check installed native module
-        shell: bash
-        env:
-          VERSION: ${{ needs.validate-release-source.outputs.version }}
-        run: |
-          python -m venv .wheel-test
-          py=.wheel-test/bin/python
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            py=.wheel-test/Scripts/python.exe
-          fi
-          "$py" -m pip install dist/*.whl
-          "$py" -I .github/scripts/check_wheel.py "$VERSION"
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: release-wheel-${{ matrix.os }}
-          path: dist/*.whl
-          if-no-files-found: error
-
   apple-silicon:
-    needs: [validate-release-source, verify, wheels]
+    needs: [validate-release-source, verify]
     permissions:
       actions: write
       contents: read
@@ -125,7 +83,7 @@ jobs:
   pypi-publish:
     name: Publish to PyPI (Trusted Publishing)
     runs-on: ubuntu-latest
-    needs: [validate-release-source, verify, wheels, apple-silicon]
+    needs: [validate-release-source, verify, apple-silicon]
     permissions:
       id-token: write
     environment:
@@ -146,7 +104,7 @@ jobs:
           prefix="dist/riotmanifest-$VERSION"
           files=(dist/*)
           [[ ${#files[@]} == 6 && -f "$prefix.tar.gz" ]]
-          for tag in 'win_amd64' 'manylinux*x86_64' 'manylinux*aarch64' 'macosx_*_x86_64' 'macosx_*_arm64'; do
+          for tag in 'win_amd64' 'manylinux2014_x86_64.*' 'manylinux2014_aarch64.*' 'macosx_*_x86_64' 'macosx_*_arm64'; do
             matches=("$prefix"-cp311-abi3-$tag.whl)
             [[ ${#matches[@]} == 1 ]]
           done

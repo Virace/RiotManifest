@@ -1,9 +1,13 @@
 """在隔离环境中检查安装的 wheel 和实际加载的原生模块."""
 
 import argparse
+import json
 import sys
 from importlib.metadata import distribution
 from importlib.util import find_spec
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from riotmanifest import Manifest, ManifestError
 from riotmanifest.diff import diff_manifests
@@ -18,9 +22,14 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("version")
     parser.add_argument("--extra", choices=["edge"])
+    parser.add_argument("--archive", type=Path)
     args = parser.parse_args()
 
     package = distribution("riotmanifest")
+    if args.archive:
+        origin = urlsplit(json.loads(package.read_text("direct_url.json") or "{}").get("url", ""))
+        if origin.scheme != "file" or not args.archive.samefile(url2pathname(origin.path)):
+            raise RuntimeError("Expected an install from the selected local distribution")
     if package.version != args.version:
         raise RuntimeError(f"Expected {args.version}, installed {package.version}")
     if "Tag: cp311-abi3-" not in (package.read_text("WHEEL") or ""):

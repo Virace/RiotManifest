@@ -34,6 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       UV_PYTHON: "3.12"
+      UV_PYTHON_PREFERENCE: only-managed
     outputs:
       version: ${{ steps.patch.outputs.version }}
     steps:
@@ -43,12 +44,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
       - uses: astral-sh/setup-uv@v10.4.2
         with:
+          version: "0.14.0"
           enable-cache: false
 
       - name: Check stable version and dependency-only push scope
@@ -80,13 +78,13 @@ jobs:
         id: patch
         run: |
           uv lock --check
-          changes="$(python .github/scripts/sync_runtime_dependency_bounds.py)"
+          changes="$(uv run --no-project python -I .github/scripts/sync_runtime_dependency_bounds.py)"
           if [[ -z "$changes" ]]; then
             echo "No base runtime dependency lower bounds changed."
             exit 0
           fi
           echo "$changes"
-          version="$(python .github/scripts/bump_patch_version.py)"
+          version="$(uv run --no-project python -I .github/scripts/bump_patch_version.py)"
           uv lock
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
@@ -101,7 +99,7 @@ jobs:
         if: steps.patch.outputs.version != ''
         run: |
           previous="$(git describe --tags --abbrev=0 --match 'v*' HEAD)"
-          python .github/scripts/dependency_release_notes.py \
+          uv run --no-project python -I .github/scripts/dependency_release_notes.py \
             --old-ref "$previous" \
             --new-ref WORKTREE \
             --output dependency-release-notes.md
