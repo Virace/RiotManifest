@@ -197,6 +197,28 @@ pub extern "C" fn plan(index: usize) -> i32 {
     })
 }
 
+/// 宿主只传按物理位置排序的分片序号，长度和偏移取自当前清单。
+#[unsafe(no_mangle)]
+pub extern "C" fn transfer_ends(gap_bytes: u32) -> i32 {
+    query(|state| {
+        let Some(manifest) = &state.manifest else {
+            return -2;
+        };
+        let (rows, remainder) = state.input.as_chunks::<4>();
+        let indices = rows.iter().map(|row| u32::from_le_bytes(*row) as usize);
+        if !remainder.is_empty() || indices.clone().any(|i| i >= manifest.chunks.len()) {
+            return -2;
+        }
+        let chunks = indices.map(|i| {
+            let chunk = manifest.chunks[i];
+            (u64::from(chunk.bundle), chunk)
+        });
+        let ends = rman_core::transfer_ends(chunks, gap_bytes, 1 << 20, 4 << 20);
+        state.output.extend(ends.into_iter().map(|n| n as u64));
+        state.output.len() as i32
+    })
+}
+
 /// 只接受宿主计算的摘要，预期值必须取自当前实例的原始索引。
 #[unsafe(no_mangle)]
 pub extern "C" fn verify(index: usize, actual: u64) -> i32 {

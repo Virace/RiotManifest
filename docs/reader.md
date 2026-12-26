@@ -88,17 +88,40 @@ with Manifest(Path("game.manifest"), range_source=Path("bundles")) as manifest:
 | `timeout` | 30 秒 | 每次 HTTP 连接和读取的超时，独立于自定义函数 |
 | `concurrency` | 16 | 当前清单的物理请求并发上限 |
 | `cache_bytes` | 64 MiB | 已验证的完整展开分片按最近使用顺序淘汰，0 禁用缓存，仍可共享在途请求 |
+| `read_gap_bytes` | 0 | 单次连续请求允许跨过的间隙字节总数，取 0 到 32768 的整数 |
 
 每次按需 HTTP 请求只包含一个范围。首尾相接的压缩区间可合并至 2 MiB，单个更大的分片仍需完整读取。响应必须是 206，且 `Content-Range` 与请求一致。收到 200 会在检查响应头后关闭该响应，禁止自动接收整包。批量下载的间隙容忍和整包选项仅适用于[批量下载](manifest.md)。
 
+### 合并小间隙
+
+当前源码支持 `read_gap_bytes`，PyPI 3.0.1 尚无此参数。多个偏移已经确定时，一次传给 `read_many`、`aread_many` 或 `prefetch`。读取器先复用缓存和在途分片，再按同一 Bundle 内的物理位置排列缺片。不会等待后续调用来凑请求。
+
+默认只合并紧邻分片，按批解压。设置正数后，每次合并请求的压缩跨度和目标展开量各不超过 2 MiB，所有间隙合计不超过 `read_gap_bytes`。间隙随单段 Range 取回，跳过解压、校验和缓存。单个超预算分片仍独自完整读取。这个选项与批量下载的 `gap_tolerance` 相互独立。
+
+以本文开头的 GAME 16.24 清单为例，云顶地图中两个 48 字节的文件区间在 Bundle `4079E9202FC33DB5` 中各占 57 字节。
+
+```python
+from riotmanifest import Manifest
+
+url = "https://lol.secure.dyn.riotcdn.net/channels/public/releases/71598DE0893FA296.manifest"
+with Manifest(url, expected_id=0x71598DE0893FA296, read_gap_bytes=518) as manifest:
+    with manifest.open("DATA/FINAL/Maps/Shipping/Map22.wad.client") as stream:
+        first, second = stream.read_many([(1752204, 48), (1752753, 48)])
+    stats = manifest.stats
+    print(stats.requests, stats.useful_bytes, stats.transferred_bytes)
+```
+
+冷缓存且无重试时，示例发送 `Range: bytes=5049015-5049646`，输出 `1 114 632`。改为 517 或 0 时输出 `2 114 114`。多传 518 字节能省一次请求，实际耗时需在应用中测量。
+
 ## 读量与错误
 
-`file.plan(ranges).transfer_bytes` 估算空缓存下去重后的压缩正文长度，不含重试和协议开销。`manifest.stats` 返回此清单所有区间读取的计数快照，批量下载另计。
+`file.plan(ranges).transfer_bytes` 估算空缓存下去重后的目标分片压缩长度，不含间隙、重试和协议开销。`manifest.stats` 返回此清单所有区间读取的计数快照，批量下载另计。
 
 | 字段 | 口径 |
 | --- | --- |
 | `requests`、`retries` | 物理请求总次数和其中的额外尝试次数，包含本地源 |
-| `transferred_bytes` | 收到的压缩正文，包含校验失败前已读取的字节 |
+| `useful_bytes` | 校验成功并交付或预取的完整分片压缩量，缓存和在途复用不重复计入 |
+| `transferred_bytes` | 收到的压缩正文，包含间隙、重试和校验失败前已读取的字节 |
 | `decoded_bytes` | 校验通过并交付给等待者或预取的完整展开分片字节 |
 | `logical_bytes` | 成功返回给调用方的逻辑字节，包含重复读取，不含预取 |
 | `cache_hits`、`shared_hits` | 缓存命中和在途合并次数，按每次操作涉及的唯一分片计 |

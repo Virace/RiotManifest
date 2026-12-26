@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -27,7 +27,6 @@ if TYPE_CHECKING:
 
 _Key = tuple[int, int, int]
 _Ranges = Iterable[tuple[int, int]]
-_MAX_MERGED_BYTES = 2 * 1024**2
 _MAX_DECODED_BATCH = 2 * 1024**2
 _MAX_DECODED_CHUNKS = 512
 _LOGGER = logging.getLogger("riotmanifest.reader")
@@ -45,6 +44,7 @@ class ReaderStats:
     shared_hits: int = 0
     cache_bytes: int = 0
     retries: int = 0
+    useful_bytes: int = 0
 
 
 @dataclass(slots=True)
@@ -96,6 +96,7 @@ class Reader:
         bundle_urls: Sequence[str],
         source: RangeSource | None = None,
         cache_bytes: int = 64 * 1024**2,
+        read_gap_bytes: int = 0,
         concurrency: int = 16,
         max_retries: int = 5,
         timeout: float = 30.0,
@@ -107,6 +108,7 @@ class Reader:
             bundle_urls: 可互换的 Bundle 镜像前缀。
             source: 可选的本地目录或同步区间函数，指定后不访问镜像。
             cache_bytes: 已校验正文缓存上限，0 关闭缓存。
+            read_gap_bytes: 每次物理请求允许跨过的累计间隙字节数。
             concurrency: 同时读取的物理区间数上限。
             max_retries: 首次请求失败后允许的额外尝试次数。
             timeout: 每次连接及读取的超时秒数。
@@ -116,6 +118,8 @@ class Reader:
         """
         if source is None and not bundle_urls:
             raise ValueError("区间读取需要 Bundle 镜像或 range_source")
+        if type(read_gap_bytes) is not int or not 0 <= read_gap_bytes <= 32 << 10:
+            raise ValueError("read_gap_bytes 必须是 0 到 32768 之间的整数")
         if (
             any(type(value) is not int for value in (cache_bytes, max_retries, concurrency))
             or cache_bytes < 0
@@ -140,6 +144,7 @@ class Reader:
         self._closed = False
         self._stats = ReaderStats()
         self._budget = cache_bytes
+        self._gap_bytes = read_gap_bytes
         self._cache: OrderedDict[_Key, bytes] = OrderedDict()
         self._flights: dict[_Key, _Flight] = {}
         self._active: dict[str, _Read] = {}
@@ -248,7 +253,7 @@ class Reader:
             read.source._check()
             self._active[read.id] = read
             queue = self._background if read.prefetch else self._foreground
-            job: list[_Flight] = []
+            missing: list[_Flight] = []
             for key, chunk in ordered:
                 if key in self._cache:
                     self._cache.move_to_end(key)
@@ -265,14 +270,12 @@ class Reader:
                         self._foreground[flight.request_id] = self._background.pop(flight.request_id)
                     continue
 
-                # 只合并首尾相接的物理压缩区间，禁止为凑整包而跨越未选中的分片。
-                if not job or not _adjacent(job, chunk):
-                    job = []
-                    request_id = operation_id()
-                    queue[request_id] = job
-                flight = _Flight(key, chunk, request_id, {read.id: read})
+                flight = _Flight(key, chunk, "", {read.id: read})
                 self._flights[key] = flight
-                job.append(flight)
+                missing.append(flight)
+
+            for job in self._groups(missing):
+                queue[job[0].request_id] = job
 
             self._stats.cache_hits += hits
             if read.missing:
@@ -284,6 +287,24 @@ class Reader:
             self._event(read.id, "cache_hit", "cache", chunks=hits)
         for request_id in joined:
             self._event(read.id, "request_joined", "fetch", request_id=request_id)
+
+    def _groups(self, flights: list[_Flight]) -> Iterator[list[_Flight]]:
+        """输入已按物理位置排序，单片不需要跨绑定规划."""
+        if not flights:
+            return
+        ends = [1]
+        if len(flights) > 1:
+            ends = _native.transfer_ends([f.chunk for f in flights], self._gap_bytes, _MAX_DECODED_BATCH)
+        start = 0
+        for end in ends:
+            group = flights if start == 0 and end == len(flights) else flights[start:end]
+            # 重试时保留原编号，拆出的额外请求单独编号，避免同一次尝试对应多个物理范围。
+            if start or not group[0].request_id:
+                request_id = operation_id()
+                for flight in group:
+                    flight.request_id = request_id
+            yield group
+            start = end
 
     def _dispatch(self) -> None:
         """有空闲线程时优先启动交互请求，避免预取挤占执行器的排队位置."""
@@ -316,6 +337,7 @@ class Reader:
                 return
             del self._flights[flight.key]
             if isinstance(result, bytes):
+                self._stats.useful_bytes += flight.chunk.compressed_size
                 self._stats.decoded_bytes += len(result)
                 if 0 < len(result) <= self._budget:
                     self._cache[flight.key] = result
@@ -335,13 +357,16 @@ class Reader:
             flight.waiters.clear()
 
     def _run(self, job: list[_Flight]) -> None:
-        """顺序重试同一物理请求，保留已成功交付的相邻分片."""
+        """取消或部分成功可能留下更大间隙。拆分后沿用原请求的剩余重试次数."""
         try:
-            for attempt in range(self._max_retries + 1):
+            pending = deque([(job, 0)])
+            while pending:
+                live, attempt = pending.popleft()
                 with self._lock:
-                    live = [flight for flight in job if flight.waiters]
-                    if not live:
-                        return
+                    if not all(f.waiters for f in live):
+                        remaining = [f for f in live if f.waiters]
+                        pending.extend((group, attempt) for group in self._groups(remaining))
+                        continue
                 first, last = live[0].chunk, live[-1].chunk
                 length = last.offset + last.compressed_size - first.offset
                 mirror = (first.bundle_id + attempt) % len(self._urls) if self._pool is not None else None
@@ -356,8 +381,9 @@ class Reader:
                 self._request_event(live, "request_started", "fetch", **context)
                 with self._lock:
                     # 诊断监听或等待网络期间可能已有操作被取消。
-                    if not any(flight.waiters for flight in live):
-                        return
+                    if not all(flight.waiters for flight in live):
+                        pending.append((live, attempt))
+                        continue
                     self._stats.requests += 1
                     self._stats.retries += int(attempt > 0)
                 try:
@@ -381,7 +407,8 @@ class Reader:
                     else:
                         retry = error
                 if retry is None:
-                    return
+                    continue
+                pending.append((live, attempt + 1))
                 self._request_event(
                     live,
                     "retry",
@@ -555,13 +582,3 @@ def _restore_batches(flights: list[_Flight]) -> Iterator[list[_Flight]]:
         total += flight.chunk.size
     if start < len(flights):
         yield flights[start:]
-
-
-def _adjacent(job: list[_Flight], chunk: Chunk) -> bool:
-    """只有同 Bundle 内相邻且合并后不超过缓冲预算的请求才能共用一次传输."""
-    last = job[-1].chunk
-    return (
-        last.bundle_id == chunk.bundle_id
-        and last.offset + last.compressed_size == chunk.offset
-        and chunk.offset + chunk.compressed_size - job[0].chunk.offset <= _MAX_MERGED_BYTES
-    )

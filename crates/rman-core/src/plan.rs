@@ -1,6 +1,6 @@
 //! 保留请求顺序。物理去重由宿主按清单、算法和分片标识完成，不能合并逻辑写入位置。
 
-use crate::{Code, Error, Manifest, Result, Stage};
+use crate::{Chunk, Code, Error, Manifest, Result, Stage};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Part {
@@ -14,6 +14,51 @@ pub struct Part {
 pub struct Plan {
     pub parts: Vec<Part>,
     pub hash_type: u8,
+}
+
+/// 对宿主筛选、去重并按 Bundle 和偏移排序的分片，返回每段末尾的排他下标。
+/// 间隙按整段累计，只有目标分片计入展开预算。单片无论多大都必须完整读取。
+pub fn transfer_ends(
+    chunks: impl IntoIterator<Item = (u64, Chunk)>,
+    gap_bytes: u32,
+    max_span: u64,
+    max_expanded: u64,
+) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut bundle = 0;
+    let mut start = 0;
+    let mut end = 0;
+    let mut extra = 0;
+    let mut expanded = 0;
+    let mut count = 0;
+    for (id, chunk) in chunks {
+        let next = chunk.offset + u64::from(chunk.compressed_size);
+        let size = u64::from(chunk.size);
+        let gap = chunk.offset.checked_sub(end);
+        if count > 0
+            && id == bundle
+            && gap.is_some_and(|n| n <= u64::from(gap_bytes) - extra)
+            && next - start <= max_span
+            && expanded + size <= max_expanded
+        {
+            extra += chunk.offset - end;
+            expanded += size;
+        } else {
+            if count > 0 {
+                ends.push(count);
+            }
+            bundle = id;
+            start = chunk.offset;
+            extra = 0;
+            expanded = size;
+        }
+        end = next;
+        count += 1;
+    }
+    if count > 0 {
+        ends.push(count);
+    }
+    ends
 }
 
 impl Manifest {
