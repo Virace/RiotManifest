@@ -10,6 +10,11 @@ on:
         description: "Build and install all five Python wheels without uploading distributions"
         type: boolean
         default: false
+      candidate_arm:
+        description: "Apple Silicon runner for the candidate check only"
+        type: choice
+        default: macos-latest
+        options: [macos-latest, macos-15]
   workflow_call:
     inputs:
       release_sha:
@@ -134,7 +139,7 @@ jobs:
   candidate-arm:
     if: inputs.candidate
     name: Build and install on macOS ARM64
-    runs-on: macos-latest
+    runs-on: ${{ inputs.candidate_arm == 'macos-15' && 'macos-15' || 'macos-latest' }}
     env:
       RELEASE_SHA: ${{ github.sha }}
       WORKFLOW_SHA: ${{ github.sha }}
