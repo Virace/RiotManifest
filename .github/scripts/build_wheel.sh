@@ -11,9 +11,18 @@ versions=(3.12)
 case "$1" in
   manylinux2014_*)
     [[ "$1" == "manylinux2014_$(uname -m)" ]]
-    # 复用宿主的原生 Rust 工具链和 uv。镜像为对应架构提供编译器与 glibc 基线。
+    # ARM 宿主的 GNU 版 uv 需要 glibc 2.28，不能在 manylinux2014 的 2.17 中启动。
+    uv_bin="$(command -v uv)"
+    if [[ "$1" == manylinux2014_aarch64 ]]; then
+      tools="$(mktemp -d)"
+      curl -fsSL --retry 2 -o "$tools/uv.tar.gz" \
+        https://github.com/astral-sh/uv/releases/download/0.14.0/uv-aarch64-unknown-linux-musl.tar.gz
+      echo "b2e6fd5c9810c7a510850c23d53b673c46c38cbdf88c20c20a4e2f2fcc6c699c  $tools/uv.tar.gz" | sha256sum -c -
+      tar -xzf "$tools/uv.tar.gz" -C "$tools" uv-aarch64-unknown-linux-musl/uv
+      uv_bin="$tools/uv-aarch64-unknown-linux-musl/uv"
+    fi
     docker run --rm -v "$PWD:/io" -w /io \
-      -v "$(rustc --print sysroot):/opt/rust:ro" -v "$(command -v uv):/opt/tools/uv:ro" \
+      -v "$(rustc --print sysroot):/opt/rust:ro" -v "$uv_bin:/opt/tools/uv:ro" \
       -e UV_PYTHON_PREFERENCE "quay.io/pypa/$1:latest" \
       bash -c 'export PATH="/opt/rust/bin:/opt/tools:$PATH"; exec "$@"' bash \
       "${build[@]}" --compatibility manylinux2014
