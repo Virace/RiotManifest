@@ -1,5 +1,5 @@
 import { decompressInto, type Zstd } from "./codec.js";
-import { ManifestError } from "./events.js";
+import { integerOption, ManifestError } from "./events.js";
 
 export interface FileInfo {
   readonly id: bigint;
@@ -42,8 +42,10 @@ export interface ReadPlan {
   readonly hashType: number;
   readonly parts: readonly Part[];
   readonly transfers: readonly Transfer[];
-  /** 冷缓存下实际需要读取的压缩字节数，重复分片仅计算一次。 */
+  /** 冷缓存下去重的目标分片压缩字节数，不含间隙。 */
   readonly compressedBytes: bigint;
+  /** 冷缓存下计划传输的字节数，含间隙，不含重试。 */
+  readonly transferBytes: bigint;
 }
 
 export type WasmSource = WebAssembly.Module | Uint8Array;
@@ -57,6 +59,7 @@ interface Wasm {
   lookup(): number;
   file(index: number): number;
   plan(index: number): number;
+  transfer_ends(gapBytes: number): number;
   verify(index: number, actual: bigint): number;
 }
 
@@ -75,32 +78,6 @@ async function compile(): Promise<WebAssembly.Module> {
   }
 }
 
-/** 只合并连续命中的物理区间，避免顺带取回中间的无关数据。 */
-export function transfers(chunks: Chunk[]): Transfer[] {
-  const jobs: {bundleId: bigint; offset: bigint; length: bigint; chunks: Chunk[]}[] = [];
-  chunks.sort((a, b) => a.bundleId === b.bundleId
-    ? Number(a.offset - b.offset) : a.bundleId < b.bundleId ? -1 : 1);
-  let expanded = 0n;
-  for (const chunk of chunks) {
-    const previous = jobs.at(-1);
-    if (previous && previous.bundleId === chunk.bundleId &&
-        previous.offset + previous.length === chunk.offset &&
-        previous.length + chunk.compressedSize <= 2n ** 20n &&
-        expanded + chunk.size <= 4n * 2n ** 20n) {
-      previous.length += chunk.compressedSize;
-      previous.chunks.push(chunk);
-      expanded += chunk.size;
-    } else {
-      jobs.push({
-        bundleId: chunk.bundleId, offset: chunk.offset,
-        length: chunk.compressedSize, chunks: [chunk],
-      });
-      expanded = chunk.size;
-    }
-  }
-  return jobs;
-}
-
 function checkU64(value: bigint): void {
   if (typeof value !== "bigint" || value < 0n) throw new ManifestError("invalid_range", "plan");
   if (value > 0xffff_ffff_ffff_ffffn) throw new ManifestError("overflow", "plan");
@@ -108,19 +85,20 @@ function checkU64(value: bigint): void {
 
 /** 一个实例只处理一个清单。每次内存增长后重新取视图，调用之间不保留 Wasm 借用。 */
 export class Core {
-  private constructor(private readonly wasm: Wasm) {}
+  private constructor(private readonly wasm: Wasm, private readonly gapBytes: number) {}
 
-  static async create(source?: WasmSource): Promise<Core> {
+  static async create(source?: WasmSource, readGapBytes = 0): Promise<Core> {
+    const gapBytes = integerOption(readGapBytes, 0, 32 << 10);
     const module = source instanceof Uint8Array
       ? await WebAssembly.compile(new Uint8Array(source))
       : source ?? await (defaultModule ??= compile());
     const instance = await WebAssembly.instantiate(module);
     const wasm = instance.exports;
-    const methods = ["reserve", "output", "header", "parse", "lookup", "file", "plan", "verify"];
+    const methods = ["reserve", "output", "header", "parse", "lookup", "file", "plan", "transfer_ends", "verify"];
     if (!(wasm.memory instanceof WebAssembly.Memory) || methods.some((name) => typeof wasm[name] !== "function")) {
       throw new ManifestError("abi_mismatch", "open");
     }
-    return new Core(wasm as unknown as Wasm);
+    return new Core(wasm as unknown as Wasm, gapBytes);
   }
 
   get memoryBytes(): number {
@@ -196,7 +174,7 @@ export class Core {
     };
   }
 
-  plan(index: number, ranges: readonly Span[]): ReadPlan {
+  plan(index: number, ranges: readonly Span[]) {
     const bytes = this.input(ranges.length * 16);
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     for (const [i, { offset, length }] of ranges.entries()) {
@@ -209,7 +187,6 @@ export class Core {
     const { number, word } = this.result(count);
     const parts: Part[] = [];
     const unique = new Map<bigint, Chunk>();
-    let compressedBytes = 0n;
     for (let i = 0; i < count; ++i) {
       const row = 1 + i * 10;
       const id = word(row + 4);
@@ -220,15 +197,39 @@ export class Core {
           compressedSize: word(row + 7), size: word(row + 8), index: number(row + 9),
         };
         unique.set(id, chunk);
-        compressedBytes += chunk.compressedSize;
       }
       parts.push({
         request: number(row), output: word(row + 1), offset: word(row + 2), length: word(row + 3), chunk,
       });
     }
-    return {
-      hashType: number(0), parts, transfers: transfers([...unique.values()]), compressedBytes,
-    };
+    return { hashType: number(0), parts, unique };
+  }
+
+  /** 冷缓存估算与实际缺片共用分段规则。只把待取的分片序号送回索引。 */
+  transfers(chunks: Chunk[]): Transfer[] {
+    if (!chunks.length) return [];
+    if (chunks.length === 1) {
+      const { bundleId, offset, compressedSize: length } = chunks[0]!;
+      return [{ bundleId, offset, length, chunks }];
+    }
+    chunks.sort((a, b) => a.bundleId === b.bundleId
+      ? Number(a.offset - b.offset) : a.bundleId < b.bundleId ? -1 : 1);
+    const bytes = this.input(chunks.length * 4);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    chunks.forEach((chunk, i) => view.setUint32(i * 4, chunk.index, true));
+    const count = this.wasm.transfer_ends(this.gapBytes);
+    const { number } = this.result(count);
+    const jobs: Transfer[] = [];
+    let start = 0;
+    for (let i = 0; i < count; ++i) {
+      const end = number(i);
+      const { bundleId, offset } = chunks[start]!;
+      const last = chunks[end - 1]!;
+      const length = last.offset + last.compressedSize - offset;
+      jobs.push({ bundleId, offset, length, chunks: chunks.slice(start, end) });
+      start = end;
+    }
+    return jobs;
   }
 
   verify(index: number, actual: bigint): void {

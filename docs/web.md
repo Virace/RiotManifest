@@ -69,7 +69,7 @@ try {
 
 - `Manifest.open(raw, options)` 接收 `Uint8Array`。`expectedId` 可防止拿错清单。应用如需验证清单来源或固定完整内容，应自行检查可信摘要。默认按需编译同目录 `rman.wasm`，也可传入 `wasm: Uint8Array | WebAssembly.Module`。同一模块可多次实例化，每份清单有独立索引、来源和缓存。
 - `summary` 提供清单 ID、版本、原始字节数及文件、Bundle、物理分片、唯一分片和逻辑引用数。`find(path)` 精确查找，未命中返回 `undefined`。`files({ language, pattern })` 按清单顺序惰性枚举，语言标记忽略大小写，正则匹配完整路径。文件元数据包含 `name`、`id`、`size`、`link`、`flags`、`parameterIndex`、`hashType` 和 `chunkCount`。缺省的参数索引保留为 `undefined`，实际算法由共享核心按第 0 项解析。
-- ID、逻辑偏移、Bundle 偏移、区间和分片长度都用 `bigint`。所有区间表示 `[offset, offset + length)`。`plan` 返回每次请求的写入位置 `parts`、冷缓存压缩区间 `transfers`、去重后压缩字节数 `compressedBytes` 和 `hashType`。查询与规划不需要 `source`，不会读取 Bundle。
+- ID、逻辑偏移、Bundle 偏移、区间和分片长度都用 `bigint`。所有区间表示 `[offset, offset + length)`。`plan` 返回每次请求的写入位置 `parts`、冷缓存压缩区间 `transfers` 和 `hashType`。`compressedBytes` 只计去重后的目标分片，`transferBytes` 还包括合并间隙。两者均按冷缓存、无重试估算。查询与规划不需要 `source`，不会读取 Bundle。
 - `readAt`、`readMany` 先检查整组区间，再按请求顺序交付独立的 `Uint8Array`。负数、溢出、越界分别报 `invalid_range`、`overflow` 和 `out_of_bounds`。文件尾允许零长度，空读不请求数据。单次交付总长度上限为 256 MiB，更大文件请分批读取。`prefetch(ranges, options)` 仅填充缓存，尚未启动的预取排在交互读取之后。
 - 通过 `{ signal: controller.signal }` 取消打开、读取或预取。关闭文件只影响这个句柄，关闭清单会作废所有句柄。取消一个等待者不会中断其他读者，最后一个等待者退出时撤销排队任务并通知来源中止。在同步解压或 Wasm 计算期间，取消要等控制权回到事件循环才会生效。
 
@@ -81,17 +81,42 @@ try {
 
 ## 数据源和校验
 
-`fetchBundles(base, options)` 在目录后拼接十六位大写十六进制 ID 和 `.bundle`，发单段 HTTP Range。仅合并同一 Bundle 中命中且连续的分片，不额外跨越空隙。合并后最多 1 MiB 压缩数据、4 MiB 展开数据，超过合并预算的单片单独取回。
+`fetchBundles(base, options)` 在目录后拼接十六位大写十六进制 ID 和 `.bundle`，发单段 HTTP Range。默认只合并同一 Bundle 中紧邻的分片。每次合并请求最多覆盖 1 MiB 压缩区间、4 MiB 目标展开数据，超过合并预算的单片单独取回。
 
 - 默认 `rangeCheck: "strict"` 要求 206、匹配的 [Content-Range](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Range)、精确压缩长度和未再编码的正文。收到 200 时立即取消正文并报 `range_ignored`。缺少可见范围头报 `range_unavailable`，范围错误报 `range_mismatch`。可配置的跨域服务器应通过 `Access-Control-Expose-Headers: Content-Range` 公开范围。
 - 显式 `rangeCheck: "content"` 只放宽不可见的范围头。此时无法直接核对响应起点，已知错位、200、短读或多读仍被拒绝。两种模式都要核对展开长度和每个分片的内容 ID。优先使用可公开范围头的源。CORS 拒绝整个请求时，这个选项无效。
 - 本地文件可用 `localBundles((bundleId, manifestId) => files.get(bundleId))`，返回 `File`、`Blob`、`Uint8Array` 或相应 Promise。自定义 `source` 接收 `{ manifestId, bundleId, offset, length, requestId, attempt, signal }`，返回精确压缩字节。应用应处理 `signal`，并在同一清单生命周期内保持数据源与版本一致。
 - `Manifest.open` 默认 `concurrency: 6`、`timeoutMs: 15000`、`attempts: 1`、`cacheBytes: 16777216`。超时按单次来源读取计算。传入 `fetchBundles([primary, secondary])` 并设置 `attempts: 2` 可在重试时换镜像。每次实际请求内的全部分片通过校验后才加入按展开字节淘汰的 LRU。`cacheBytes: 0` 禁用驻留缓存，同一算法和内容 ID 的在途请求仍可共享。
-- `stats` 区分逻辑字节、来源调用次数、来源交付的压缩字节、成功展开字节、缓存命中次数、缓存占用和共享次数。`wasmMemoryBytes` 是当前实例的线性内存容量。它不包含 JS 对象、传输缓冲或宿主解压器占用。
+- `stats.bundleRequests` 记录实际来源调用次数。`bundleBytes` 累计来源返回的压缩字节，含间隙及重试。`usefulBytes` 只计验证成功并交付或预取的目标分片压缩量，缓存和在途复用不重复计入。`wasmMemoryBytes` 是当前实例的线性内存容量，不含 JS 对象、传输缓冲或宿主解压器占用。
 
 默认 `zstd: "auto"` 在运行时探测 [DecompressionStream](https://developer.mozilla.org/en-US/docs/Web/API/DecompressionStream/DecompressionStream) 的 `zstd` 支持，不可用时才加载 `zstd.js`。`"fallback"` 强制使用 JS。宿主已有解码器时，可传入 `zstd(frame, expected)`，返回 `Uint8Array` 或 Promise。宿主逐帧收到标准 Zstd 数据，跳过帧由绑定按 [RFC 8878](https://www.rfc-editor.org/rfc/rfc8878.html) 处理。`expected` 是该帧声明的长度，未知时是剩余输出上限。自定义解码器也应限制分配。
 
 清单最多展开 256 MiB，单个分片最多压缩 65 MiB、展开 64 MiB。JS 回退使用 `fzstd`，最多支持 32 MiB 的回溯距离，且不单独核对 Zstd 的可选帧校验和。有更大回溯窗口或依赖帧校验和的来源请使用具备相应能力的宿主解码器。分片始终按清单指定算法验证。SHA-512、SHA-256 和 RMAN 2.0 的 HKDF 使用 Web Crypto，需要安全上下文。RMAN 2.1 的 BLAKE3 在首次相关读取时才加载 `blake3.js`。
+
+### 合并小间隙
+
+当前源码的 `Manifest.open` 和 `ManifestWorker.open` 接受 `readGapBytes`，npm 3.1.0 尚无此选项。传入 0 到 32768 的整数（`number`），限制每次连续请求中所有间隙的总字节数。默认 0 关闭跨间隙合并。把已知区间一次传给 `readMany` 或 `prefetch`，读取器扣除缓存和在途命中后再规划缺片。间隙只随响应取回，不解压、校验或缓存。
+
+在[上面的示例](#从原始清单开始)中取得 `raw`、`base` 和 `expectedId` 后，可以用同一份 GAME 16.24 清单读取云顶地图。
+
+```js
+const map = await Manifest.open(raw, {
+  expectedId, readGapBytes: 518,
+  source: fetchBundles(base + "bundles/", { rangeCheck: "content" }),
+});
+try {
+  const file = map.openFile("DATA/FINAL/Maps/Shipping/Map22.wad.client");
+  const spans = [{ offset: 1752204n, length: 48n }, { offset: 1752753n, length: 48n }];
+  const plan = file.plan(spans);
+  console.log(plan.compressedBytes, plan.transferBytes);
+  const [first, second] = await file.readMany(spans);
+  console.log(first.length, second.length, map.stats);
+} finally {
+  map.close();
+}
+```
+
+冷缓存且无重试时，两个 57 字节的压缩分片合为 `4079E9202FC33DB5.bundle` 的一次 `bytes=5049015-5049646` 请求。有效 114 字节，传输 632 字节。改为 517 或 0 时仍分两次取回，共 114 字节。实际耗时取决于应用和网络。
 
 ### 共享区间的有限重试
 

@@ -272,6 +272,25 @@ fn unpack_chunk(chunk: ChunkInfo) -> (Chunk, u64) {
     )
 }
 
+/// 连续读取沿用原有的分批解压。启用跨间隙读取时，整段也受展开预算限制。
+#[pyfunction]
+fn transfer_ends(chunks: Vec<ChunkInfo>, gap_bytes: u32, max_expanded: u64) -> Vec<usize> {
+    let chunks = chunks.into_iter().map(|info| {
+        let (chunk, bundle) = unpack_chunk(info);
+        (bundle, chunk)
+    });
+    rman_core::transfer_ends(
+        chunks,
+        gap_bytes,
+        2 << 20,
+        if gap_bytes == 0 {
+            u64::MAX
+        } else {
+            max_expanded
+        },
+    )
+}
+
 #[pyfunction]
 fn restore<'py>(
     py: Python<'py>,
@@ -333,6 +352,7 @@ fn check_file(py: Python<'_>, path: PathBuf, sizes: &[u8], hash_type: u8, digest
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Index>()?;
+    module.add_function(wrap_pyfunction!(transfer_ends, module)?)?;
     module.add_function(wrap_pyfunction!(restore, module)?)?;
     module.add_function(wrap_pyfunction!(restore_many, module)?)?;
     module.add_function(wrap_pyfunction!(hash_bytes, module)?)?;

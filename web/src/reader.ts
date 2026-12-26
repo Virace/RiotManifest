@@ -1,5 +1,5 @@
 import { decompressInto, hash, type Zstd } from "./codec.js";
-import { transfers, type Chunk, type Core, type Part, type ReadPlan, type Span, type Transfer } from "./core.js";
+import type { Chunk, Core, Part, ReadPlan, Span, Transfer } from "./core.js";
 import {
   cancellable, failure, integerOption, listener, ManifestError, type Context, type Diagnostic, type diagnostics, type Listeners,
   type Progress,
@@ -12,6 +12,8 @@ export interface ReaderOptions extends Listeners {
   source?: BundleSource;
   zstd?: Zstd;
   cacheBytes?: number;
+  /** 每次按需请求的累计间隙字节上限，0 仅合并紧邻分片，最大 32768。 */
+  readGapBytes?: number;
   concurrency?: number;
   /** 旧模式按 retryable 立即重试，默认只取一次。与 retry 互斥。 */
   attempts?: number;
@@ -28,6 +30,8 @@ export interface Stats {
   logicalBytes: bigint;
   bundleRequests: number;
   bundleBytes: bigint;
+  /** 校验成功的目标分片压缩字节数，不计间隙、缓存及在途复用。 */
+  usefulBytes: bigint;
   expandedBytes: bigint;
   cacheHits: number;
   cacheBytes: number;
@@ -56,6 +60,8 @@ interface Flight {
   hashType: number;
   waiters: Set<Operation>;
   abort: AbortController;
+  replan?: boolean;
+  resume?: { attempt: number; deadline: number };
 }
 
 function key(type: number, chunk: Chunk): string {
@@ -78,7 +84,7 @@ export class Reader {
   private readonly background = new Set<Flight>();
   private readonly operations = new Set<Operation>();
   private readonly counters: Stats = {
-    logicalBytes: 0n, bundleRequests: 0, bundleBytes: 0n, expandedBytes: 0n,
+    logicalBytes: 0n, bundleRequests: 0, bundleBytes: 0n, usefulBytes: 0n, expandedBytes: 0n,
     cacheHits: 0, cacheBytes: 0, sharedRequests: 0,
   };
   private active = 0;
@@ -120,7 +126,7 @@ export class Reader {
   }
 
   read(
-    owner: symbol, context: Context, plan: ReadPlan, ranges: readonly Span[],
+    owner: symbol, context: Context, plan: Pick<ReadPlan, "hashType" | "parts">, ranges: readonly Span[],
     prefetch: boolean, signal?: AbortSignal,
   ): Promise<Output> {
     if (this.closed) throw new ManifestError("closed", "read", context);
@@ -157,7 +163,6 @@ export class Reader {
       const missing: Chunk[] = [];
       const joined = new Set<Flight>();
       const hits: Chunk[] | undefined = this.diagnostic?.debug ? [] : undefined;
-      let cachedAny = false;
       for (const parts of op.wanted.values()) {
         const chunk = parts[0]!.chunk;
         const id = key(plan.hashType, chunk);
@@ -168,7 +173,6 @@ export class Reader {
           this.cache.set(id, cached);
           this.counters.cacheHits++;
           this.deliver(op, chunk.id, cached, true);
-          cachedAny = true;
           hits?.push(chunk);
         } else if (flight) {
           joined.add(flight);
@@ -177,20 +181,23 @@ export class Reader {
           missing.push(chunk);
         }
       }
+      let jobs: Transfer[];
+      try {
+        jobs = this.core.transfers(missing);
+      } catch (cause) {
+        this.finish(op, failure(cause, context, "plan_failed", "plan"));
+        return;
+      }
       for (const flight of joined) {
         this.counters.sharedRequests++;
         op.pending.add(flight);
         flight.waiters.add(op);
       }
-      const jobs = cachedAny || joined.size ? transfers(missing) : plan.transfers;
       for (const transfer of jobs) {
-        const flight: Flight = {
+        this.enqueue({
           requestId: ++this.nextRequest, hashType: plan.hashType, transfer,
           waiters: new Set([op]), abort: new AbortController(),
-        };
-        op.pending.add(flight);
-        for (const chunk of transfer.chunks) this.inflight.set(key(plan.hashType, chunk), flight);
-        (prefetch ? this.background : this.interactive).add(flight);
+        });
       }
       if (this.diagnostic && hits) {
         for (const chunk of hits) {
@@ -239,6 +246,36 @@ export class Reader {
     const part = op.wanted.get(id)![0]!;
     const range = op.ranges[part.request]!;
     return { ...op.context, rangeIndex: part.request, fileOffset: range.offset, fileLength: range.length };
+  }
+
+  private enqueue(job: Flight): void {
+    let background = true;
+    for (const op of job.waiters) {
+      op.pending.add(job);
+      if (!op.prefetch) background = false;
+    }
+    for (const chunk of job.transfer.chunks) this.inflight.set(key(job.hashType, chunk), job);
+    (background ? this.background : this.interactive).add(job);
+  }
+
+  /** 取消可能在中间留下超预算的空隙。分拆后的请求共用原截止时间和剩余次数。 */
+  private replan(job: Flight, attempt: number, deadline: number): boolean {
+    const transfers = this.core.transfers([...job.transfer.chunks]);
+    if (transfers.length === 1) {
+      job.transfer = transfers[0]!;
+      job.replan = false;
+      return false;
+    }
+    this.forget(job);
+    for (const op of job.waiters) op.pending.delete(job);
+    for (const [i, transfer] of transfers.entries()) {
+      const waiters = new Set([...job.waiters].filter(op => transfer.chunks.some(c => op.wanted.has(c.id))));
+      this.enqueue({
+        requestId: i === 0 ? job.requestId : ++this.nextRequest, hashType: job.hashType,
+        transfer, waiters, abort: new AbortController(), resume: { attempt, deadline },
+      });
+    }
+    return true;
   }
 
   private pump(): void {
@@ -303,9 +340,6 @@ export class Reader {
 
   private async attempt(job: Flight, attempt: number, deadline: number): Promise<Map<bigint, Uint8Array>> {
     const started = this.diagnostic?.debug ? performance.now() : 0;
-    if (this.diagnostic?.debug) {
-      this.emit(job, { component: "transport", stage: "fetch", event: "request", level: "debug", attempt });
-    }
     failIfAborted(job.abort.signal);
     const raw = await this.fetch(job, attempt, deadline);
     if (this.diagnostic?.debug) this.emit(job, {
@@ -316,6 +350,7 @@ export class Reader {
     const verified = new Map<bigint, Uint8Array>();
     for (const chunk of job.transfer.chunks) {
       failIfAborted(job.abort.signal);
+      if (job.replan && this.inflight.get(key(job.hashType, chunk)) !== job) continue;
       const offset = chunk.offset - job.transfer.offset;
       const compressed = raw.subarray(Number(offset), Number(offset + chunk.compressedSize));
       const start = this.diagnostic?.debug ? performance.now() : 0;
@@ -332,6 +367,7 @@ export class Reader {
           attempt, bytes: chunk.size, elapsedMs: performance.now() - start,
         });
       } catch (error) {
+        if (job.replan && this.inflight.get(key(job.hashType, chunk)) !== job) continue;
         throw failure(error, { chunkId: chunk.id, hashType: job.hashType }, "verification_failed", "verify");
       }
     }
@@ -378,10 +414,17 @@ export class Reader {
   }
 
   private async run(job: Flight): Promise<void> {
-    const deadline = this.retry ? performance.now() + this.retry.budgetMs : Infinity;
-    for (let attempt = 1; attempt <= this.options.attempts; ++attempt) {
+    const deadline = job.resume?.deadline ?? (this.retry ? performance.now() + this.retry.budgetMs : Infinity);
+    for (let attempt = job.resume?.attempt ?? 1; attempt <= this.options.attempts; ++attempt) {
       let verified: Map<bigint, Uint8Array>;
       try {
+        if (job.replan && this.replan(job, attempt, deadline)) return;
+        if (this.diagnostic?.debug) {
+          this.emit(job, { component: "transport", stage: "fetch", event: "request", level: "debug", attempt });
+          // 监听者可能同步取消部分读者，发包前再次核对范围。
+          if (job.abort.signal.aborted) return;
+          if (job.replan && this.replan(job, attempt, deadline)) return;
+        }
         verified = await this.attempt(job, attempt, deadline);
       } catch (cause) {
         if (job.abort.signal.aborted) return;
@@ -403,6 +446,7 @@ export class Reader {
       let expanded = 0n;
       for (const chunk of job.transfer.chunks) {
         this.store(key(job.hashType, chunk), verified.get(chunk.id)!);
+        this.counters.usefulBytes += chunk.compressedSize;
         expanded += chunk.size;
       }
       this.counters.expandedBytes += expanded;
@@ -437,6 +481,19 @@ export class Reader {
       if (!job.waiters.size) {
         this.forget(job);
         job.abort.abort();
+      } else if (job.transfer.chunks.length > 1) {
+        // 已发出的响应仍以原始 offset 切片，下次发包前再缩小物理范围。
+        const waiters = [...job.waiters];
+        const chunks = job.transfer.chunks.filter(chunk => {
+          if (waiters.some(other => other.wanted.has(chunk.id))) return true;
+          const id = key(job.hashType, chunk);
+          if (this.inflight.get(id) === job) this.inflight.delete(id);
+          return false;
+        });
+        if (chunks.length < job.transfer.chunks.length) {
+          job.transfer = { ...job.transfer, chunks };
+          job.replan = true;
+        }
       }
     }
     const cancelled = error?.code === "cancelled" || error?.code === "closed";

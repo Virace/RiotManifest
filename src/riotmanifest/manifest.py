@@ -58,10 +58,10 @@ class Plan(NamedTuple):
 
     @property
     def transfer_bytes(self) -> int:
-        """按空缓存估算传输量.
+        """按空缓存估算目标分片的压缩总量.
 
         Returns:
-            去重后的压缩字节数，不含协议开销。
+            去重后的压缩字节数，不含间隙、重试和协议开销。
         """
         return sum({part.chunk.id: part.chunk.compressed_size for part in self.parts}.values())
 
@@ -273,6 +273,7 @@ class Manifest:
         bundle_urls: Sequence[str] | None = None,
         range_source: RangeSource | None = None,
         cache_bytes: int = 64 << 20,
+        read_gap_bytes: int = 0,
         concurrency: int = 16,
         max_retries: int = 5,
         timeout: float = 30.0,
@@ -290,6 +291,7 @@ class Manifest:
             bundle_urls: 等价的 Bundle 镜像目录，默认使用 Riot 公共镜像。
             range_source: 本地 Bundle 目录或同步的 (bundle_id, offset, length) 读取函数。
             cache_bytes: 已验证的按需读取缓存上限，0 禁用。
+            read_gap_bytes: 单次按需请求允许跨过的间隙总字节数，0 仅合并紧邻分片，上限 32 KiB。
             concurrency: 请求并发上限。
             max_retries: 首次请求后的额外重试次数。
             timeout: 单次区间连接和读取超时秒数。
@@ -355,6 +357,7 @@ class Manifest:
             bundle_urls=self.bundle_urls,
             source=range_source,
             cache_bytes=cache_bytes,
+            read_gap_bytes=read_gap_bytes,
             concurrency=concurrency,
             max_retries=max_retries,
             timeout=timeout,

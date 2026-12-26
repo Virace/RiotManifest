@@ -73,7 +73,7 @@ export class Manifest {
     let stage = "open";
     try {
       checkOpen(options.signal);
-      const core = await cancellable(Core.create(options.wasm), options.signal, "open");
+      const core = await cancellable(Core.create(options.wasm, options.readGapBytes), options.signal, "open");
       checkOpen(options.signal);
       stage = "header";
       const header = core.header(raw);
@@ -204,7 +204,7 @@ class FileSource implements RangeFile {
     return session;
   }
 
-  private prepare(ranges: readonly Span[], context: Context): ReadPlan {
+  private prepare(ranges: readonly Span[], context: Context) {
     const { core, reader } = this.current(context);
     try {
       const plan = core.plan(this.index, ranges);
@@ -228,7 +228,13 @@ class FileSource implements RangeFile {
   }
 
   plan(ranges: readonly Span[], options?: Pick<ReadOptions, "operationId">): ReadPlan {
-    return this.prepare(ranges, this.context(ranges, options?.operationId));
+    const context = this.context(ranges, options?.operationId);
+    const { hashType, parts, unique } = this.prepare(ranges, context);
+    const chunks = [...unique.values()];
+    const transfers = this.current(context).core.transfers(chunks);
+    const compressedBytes = chunks.reduce((sum, chunk) => sum + chunk.compressedSize, 0n);
+    const transferBytes = transfers.reduce((sum, transfer) => sum + transfer.length, 0n);
+    return { hashType, parts, transfers, compressedBytes, transferBytes };
   }
 
   private async read(ranges: readonly Span[], prefetch: boolean, options?: ReadOptions) {

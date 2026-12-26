@@ -7,7 +7,7 @@ mod plan;
 
 pub use error::{Code, Error, Result, Stage};
 pub use index::{Bundle, Chunk, File, Manifest};
-pub use plan::{Part, Plan};
+pub use plan::{Part, Plan, transfer_ends};
 
 /// 仅传回阶段与计量值。计时由原生执行层或浏览器宿主负责，操作标识由发起者关联。
 #[derive(Debug, Clone, Copy)]

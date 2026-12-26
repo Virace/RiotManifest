@@ -7,7 +7,7 @@
 ```python
 Manifest(
     source, *, expected_id=None, bundle_urls=None, range_source=None,
-    cache_bytes=64 << 20, concurrency=16, max_retries=5, timeout=30.0,
+    cache_bytes=64 << 20, read_gap_bytes=0, concurrency=16, max_retries=5, timeout=30.0,
     gap_tolerance=32 << 10, max_ranges_per_request=30,
     full_bundle_threshold=None, download_buffer_bytes=128 << 20, resolver=None,
 )
@@ -20,6 +20,7 @@ Manifest(
 | `bundle_urls` | 互为镜像的 Bundle 目录 URL 序列，默认 Riot 公共 CDN |
 | `range_source` | 本地 Bundle 目录，或同步函数 `(bundle_id: int, offset: int, length: int) -> bytes`，优先于网络 |
 | `cache_bytes` | 每份清单已验证的随机读缓存预算，单位为展开字节。0 关闭保留缓存 |
+| `read_gap_bytes` | [单次按需读取的间隙总预算](reader.md#合并小间隙)，整数 0 到 32768 字节。默认 0 只合并紧邻分片。PyPI 3.0.1 尚无此选项 |
 | `concurrency`、`max_retries`、`timeout` | 并发上限、首次之后的重试次数和秒级请求超时配置 |
 | `gap_tolerance`、`max_ranges_per_request` | 批量请求可合并的压缩间隙字节数、每次最大段数 |
 | `full_bundle_threshold` | 批量整包策略阈值，取值为 (0, 1]，默认禁用 |
@@ -45,7 +46,7 @@ Manifest(
 
 ## 规划与区间读取
 
-`file.plan(ranges) -> Plan` 接受任意可迭代的 `(offset, length)` 整数对。合法零长度区间无片段。`Plan.hash_type` 为验证算法，`parts` 为按请求顺序排列的 `Part` 元组，`transfer_bytes` 为冷缓存压缩估算。一个 `Part` 指定请求序号 `request`、分片内展开偏移 `offset`、长度 `length`、结果内偏移 `output` 和物理 `chunk`。
+`file.plan(ranges) -> Plan` 接受任意可迭代的 `(offset, length)` 整数对。合法零长度区间无片段。`Plan.hash_type` 为验证算法，`parts` 为按请求顺序排列的 `Part` 元组，`transfer_bytes` 为冷缓存下去重后的目标分片压缩量，不含间隙和重试。一个 `Part` 指定请求序号 `request`、分片内展开偏移 `offset`、长度 `length`、结果内偏移 `output` 和物理 `chunk`。
 
 `m.open(file)` 或 `file.open()` 返回可定位的只读 `FileSource`。所有区间均为左闭右开。见[流与窗口示例](reader.md)。
 
@@ -58,7 +59,7 @@ Manifest(
 | `window(offset, length)` | 共享底层源的子流。子流偏移从 0 开始，关闭子流不影响父流 |
 | `version` | `(manifest_id, file_index, origin, size)`，起点相对完整文件。窗口、任一父源或清单关闭后取值抛出 `ManifestError`，阶段为 `read`，错误码为 `closed` |
 | `name`、`size`、`read`、`readinto`、`seek`、`tell`、`close` | 流的逻辑文件名、窗口大小与标准二进制文件操作 |
-| `m.stats` | `ReaderStats`，含 `requests`、`retries`、`logical_bytes`、`transferred_bytes`、`decoded_bytes`、`cache_bytes`、`cache_hits`、`shared_hits`。清单下载和批量下载另计 |
+| `m.stats` | [`ReaderStats`](reader.md#读量与错误)，含 `requests`、`retries`、`logical_bytes`、`useful_bytes`、`transferred_bytes`、`decoded_bytes`、`cache_bytes`、`cache_hits`、`shared_hits`。清单下载和批量下载另计 |
 
 ## 批量下载
 
