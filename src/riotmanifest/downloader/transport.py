@@ -204,7 +204,7 @@ async def _body(response: aiohttp.ClientResponse, limit: int, transfer: Transfer
             payload = await response.content.readexactly(limit + 1)
     except asyncio.IncompleteReadError as exc:
         payload = exc.partial
-    except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
+    except (aiohttp.ClientError, OSError) as exc:
         # 即便正文在半途超时或断开，也要计入本次已经接收的流量。
         actual = response.content.total_bytes
         transfer.transferred_bytes += actual
@@ -330,7 +330,7 @@ async def fetch_job(
                 raise ManifestError("range_mismatch", "fetch", retryable=True)
             parts.extend(segment)
         return parts
-    except (asyncio.TimeoutError, TimeoutError) as exc:
+    except TimeoutError as exc:
         raise ManifestError("timeout", "fetch", retryable=True, reason=type(exc).__name__) from None
     except aiohttp.ClientPayloadError as exc:
         raise ManifestError("short_read", "fetch", retryable=True, reason=type(exc).__name__) from None

@@ -1,6 +1,6 @@
 # 测试、安装与性能验证
 
-从项目根目录执行。Python 包使用 Maturin 和 PyO3，开发环境需要 CPython 3.10+、uv、Rust stable 和平台 C/C++ 构建工具。使用 Web 时另需 Node.js 24、npm 和 `wasm32-unknown-unknown`。运行网络样本前先看数据量与输出路径。
+从项目根目录执行。Python 包使用 Maturin 和 PyO3，开发环境需要 CPython 3.11+、uv、Rust stable 和平台 C/C++ 构建工具。使用 Web 时另需 Node.js 24、npm 和 `wasm32-unknown-unknown`。运行网络样本前先看数据量与输出路径。
 
 与 league-tools 联合开发时，每次开始或恢复工作先按[开发入口](../AGENTS.md#开发入口)核对两个工作树和共同约定。检查[文件区间源](reader.md)的变化时，从 `Manifest.open()` 接到 `WAD.from_source()`，核实实际加载的两份原生扩展。下方的 `--all-extras` 仅启用 `edge`。两个独立包的[组合验证](#双库离线验证)单独运行。
 
@@ -52,8 +52,8 @@ uv run --locked --all-extras python scripts/native_notices.py --check
 
 ```powershell
 $version = uv version --short
-$wheel = (Get-Item -Path "dist/riotmanifest-$version-cp310-abi3-win_amd64.whl").FullName
-uv run --isolated --no-project --python 3.10 --with $wheel python -I .github/scripts/check_wheel.py $version
+$wheel = (Get-Item -Path "dist/riotmanifest-$version-cp311-abi3-win_amd64.whl").FullName
+uv run --isolated --no-project --python 3.11 --with $wheel python -I .github/scripts/check_wheel.py $version
 uv run --isolated --no-project --python 3.12 --with "${wheel}[edge]" python -I .github/scripts/check_wheel.py $version --extra edge
 ```
 
@@ -76,7 +76,7 @@ uv run --isolated --no-project --python 3.12 --with "${wheel}[edge]" python -I .
 ```powershell
 $ltVersion = uv version --directory ../league-tools --short
 $lt = (Get-Item -LiteralPath "../league-tools/dist/league_tools-$ltVersion-cp310-abi3-win_amd64.whl").FullName
-uv run --isolated --locked --only-group dev --python 3.10 --with $wheel --with $lt python -I -m pytest -q -o 'pythonpath=tests scripts' scripts/wad/tests
+uv run --isolated --locked --only-group dev --python 3.11 --with $wheel --with $lt python -I -m pytest -q -o 'pythonpath=tests scripts' scripts/wad/tests
 ```
 
 切换到 3.15 时替换 `--python` 的值。组合测试用内存中的 RMAN、WAD 和本地输出目录，验证条目读取、来源失效、目录比较、显式传入两份清单、BIN 回填和落盘保护。开发中也可执行 `uv run --isolated --locked --with ../league-tools python -I -m pytest -q -o "pythonpath=tests scripts" scripts/wad/tests`。

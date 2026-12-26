@@ -54,7 +54,7 @@ jobs:
           set -- dist/*.whl
           test "$#" -eq 1
           wheel="$1"
-          uv run --isolated --no-project --python 3.10 --with "$wheel" \
+          uv run --isolated --no-project --python 3.11 --with "$wheel" \
             python -I .github/scripts/check_wheel.py "$version"
           uv run --isolated --no-project --with "${wheel}[edge]" \
             python -I .github/scripts/check_wheel.py "$version" --extra edge

@@ -346,7 +346,7 @@ async def _run_workers(batch: _Batch, count: int, interval: float | None) -> Non
         while not stop.is_set():
             try:
                 await asyncio.wait_for(stop.wait(), timeout=interval)
-            except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10 的 asyncio 超时类型不同
+            except TimeoutError:
                 if batch.succeeded + batch.failed < batch.total_jobs:
                     await batch.progress("tick")
 

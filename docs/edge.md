@@ -6,7 +6,7 @@
 uv sync --locked --extra edge
 ```
 
-只有进入 `async with EdgeSelector(...)` 时才需要 dnspython。缺少依赖会抛出 `RuntimeError` 并提示安装方法。
+从 RiotManifest 3.1.0 起，`edge` 要求 dnspython 2.9.2 或更高版本。基础安装不引入它，只有进入 `async with EdgeSelector(...)` 时才加载。缺少依赖会抛出 `RuntimeError` 并提示安装方法。
 
 ## 批量下载
 

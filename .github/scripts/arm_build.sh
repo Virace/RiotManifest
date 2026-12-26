@@ -31,7 +31,7 @@ cargo --version
 
 uv run --no-project --python 3.12 --with maturin==1.17.0 \
   maturin build --release --locked --out dist
-wheels=(dist/riotmanifest-"$RELEASE_VERSION"-cp310-abi3-macosx_*_arm64.whl)
+wheels=(dist/riotmanifest-"$RELEASE_VERSION"-cp311-abi3-macosx_*_arm64.whl)
 [[ ${#wheels[@]} == 1 ]]
 uv run --no-project --isolated --python 3.12 --with "./${wheels[0]}" \
   python -I .github/scripts/check_wheel.py "$RELEASE_VERSION"
