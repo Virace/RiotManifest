@@ -75,6 +75,10 @@ cargo test --workspace --locked
 uv build --no-sources
 ```
 
+本地检查源码包可运行 `uv run --no-project --python 3.12 python -I .github/scripts/check_dist.py 版本号 sdist`，将版本号换成 `uv version --short` 的输出。检查 Windows x64 wheel 时把 `sdist` 换成 `win_amd64`。默认从 `dist/` 选择文件，另存的构建可用 `--dist 目录` 指定。脚本在隔离环境中安装所选文件，核对来源、原生模块和试装前后的 SHA-256。
+
+在 [Package CI](https://github.com/Virace/RiotManifest/actions/workflows/package-ci.yml) 选择要验证的分支，手动勾选 `candidate`，可试装同一提交的源码包和五个 cp311-abi3 wheel。覆盖 Windows x64、manylinux2014 x86_64 / aarch64 和 macOS Intel / ARM64。查看各作业摘要中的提交、解释器、文件名和 SHA-256。试跑直接使用 GitHub 的原生运行器，仅记录结果，不上传分发包。正式发布的 Apple Silicon 排队与备用构建见[测试说明](docs/TESTING.md#apple-silicon-构建与重试)。
+
 Web 使用 Node.js 24 和 `wasm32-unknown-unknown` 目标，通过独立的 `web-vX.Y.Z` 标签[发布到 npm](docs/web.md#发布到-npm)。
 
 ```sh

@@ -5,6 +5,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      candidate:
+        description: "Build and install all five Python wheels without uploading distributions"
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       release_sha:
@@ -17,6 +22,7 @@ permissions:
 
 env:
   RUSTUP_TOOLCHAIN: stable
+  SCRIPTS: ${{ inputs.release_sha && inputs.release_sha != github.sha && 'workflow/.github/scripts' || '.github/scripts' }}
 
 jobs:
   test:
@@ -31,10 +37,20 @@ jobs:
           ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
 
+      # 手动补发旧标签时只从编排提交取构建脚本，包源码始终取已核对的标签提交。
+      - &scripts
+        uses: actions/checkout@v7
+        if: inputs.release_sha != '' && inputs.release_sha != github.sha
+        with:
+          ref: ${{ github.sha }}
+          path: workflow
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           version: "0.14.0"
-          enable-cache: true
+          enable-cache: ${{ !inputs.candidate }}
 
       - name: Check lock files and Rust workspace
         run: |
@@ -46,6 +62,12 @@ jobs:
       - name: Build wheel from the source distribution
         run: uv build --no-sources
 
+      - name: Install and verify the source distribution
+        if: inputs.candidate || inputs.release_sha != ''
+        env:
+          SOURCE_SHA: ${{ inputs.release_sha || github.sha }}
+        run: uv run --no-project python -I "$SCRIPTS/check_dist.py" "$(uv version --short)" sdist
+
       - name: Verify base and optional installs in isolation
         run: |
           version="$(uv version --short)"
@@ -53,9 +75,9 @@ jobs:
           test "$#" -eq 1
           wheel="$1"
           uv run --isolated --no-project --python 3.11 --with "$wheel" \
-            python -I .github/scripts/check_wheel.py "$version"
+            python -I "$SCRIPTS/check_wheel.py" "$version"
           uv run --isolated --no-project --with "${wheel}[edge]" \
-            python -I .github/scripts/check_wheel.py "$version" --extra edge
+            python -I "$SCRIPTS/check_wheel.py" "$version" --extra edge
 
       - name: Run Python tests against the installed wheel
         run: |
@@ -64,12 +86,67 @@ jobs:
             python -I -m pytest -q
 
       - name: Save the tested source distribution
-        if: inputs.release_sha != ''
+        if: inputs.release_sha != '' && !inputs.candidate
         uses: actions/upload-artifact@v7
         with:
           name: release-sdist
           path: dist/*.tar.gz
           if-no-files-found: error
+
+  wheels:
+    if: inputs.candidate || inputs.release_sha != ''
+    name: Build and install on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, platform: manylinux2014_x86_64}
+          - {os: ubuntu-24.04-arm, platform: manylinux2014_aarch64}
+          - {os: windows-latest, platform: win_amd64}
+          - {os: macos-15-intel, platform: macosx_x86_64}
+    runs-on: ${{ matrix.os }}
+    env:
+      SOURCE_SHA: ${{ inputs.release_sha || github.sha }}
+      UV_PYTHON_PREFERENCE: only-managed
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - *scripts
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - name: Build and check the native wheel
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          RELEASE_VERSION="$(uv version --short)" bash "$SCRIPTS/build_wheel.sh" "${{ matrix.platform }}"
+      - uses: actions/upload-artifact@v7
+        if: inputs.release_sha != '' && !inputs.candidate
+        with:
+          name: release-wheel-${{ matrix.os }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  # 试跑直接使用原生机器，无需正式发布调度器的写权限和备用机凭据。
+  candidate-arm:
+    if: inputs.candidate
+    name: Build and install on macOS ARM64
+    runs-on: macos-latest
+    env:
+      RELEASE_SHA: ${{ github.sha }}
+      WORKFLOW_SHA: ${{ github.sha }}
+      UV_PYTHON_PREFERENCE: only-managed
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build and verify the Apple Silicon archive locally
+        run: |
+          bash .github/scripts/arm_build.sh --check-only
 
   web:
     name: Build and test Web
