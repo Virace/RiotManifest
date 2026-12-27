@@ -1,6 +1,6 @@
 # RiotManifest Python API 参考
 
-以下为 Python `3.2.0.dev0` 源码接口。浏览器的 TypeScript、异步续读和 Worker 用法见 [Web 包](web.md)。模块根导出 `Manifest`、`File`、`Bundle`、`Chunk`、`Plan`、`Part`、`ReadBatch`、`FileSource`、`ReaderStats`、`ManifestError`、`DownloadBatchError`、`BundleJobFailure`、`DownloadProgress` 和 `diff_manifests`。开发版新增 `verify_chunk`、`ChunkKey`、`ChunkStore` 和 `MultiRangeSource`。应用无需直接调用 `_native`。
+以下为 Python `3.2.0` 接口。浏览器的 TypeScript、异步续读和 Worker 用法见 [Web 包](web.md)。模块根导出 `Manifest`、`File`、`Bundle`、`Chunk`、`Plan`、`Part`、`ReadBatch`、`FileSource`、`ReaderStats`、`ManifestError`、`DownloadBatchError`、`BundleJobFailure`、`DownloadProgress` 和 `diff_manifests`。3.2.0 新增 `verify_chunk`、`ChunkKey`、`ChunkStore` 和 `MultiRangeSource`。应用无需直接调用 `_native`。
 
 ## 清单与文件
 
