@@ -98,7 +98,7 @@ print(pair.lcu.version.exe_version, pair.game.version.metadata_version)
 
 ### 复用已打开的清单
 
-Python 开发版 `3.2.0.dev0` 支持 `inspect_open`。应用已经从上传的 RMAN 字节或指定 ID 打开清单时，直接传入它，版本读取沿用该清单的区间源、校验和缓存。调用后仍可继续读取普通文件。清单由应用关闭。
+Python 包 3.2.0 支持 `inspect_open`。应用已经从上传的 RMAN 字节或指定 ID 打开清单时，直接传入它，版本读取沿用该清单的区间源、校验和缓存。调用后仍可继续读取普通文件。清单由应用关闭。
 
 ```python
 from riotmanifest import Manifest

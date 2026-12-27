@@ -118,7 +118,7 @@ with Manifest(Path("game.manifest"), range_source=Path("bundles")) as manifest:
 
 ### 校验和复用展开分片
 
-Python 开发版 `3.2.0.dev0` 可独立校验本地文件中的一片。例如核对与清单同路径的 WAD 首片，只读取该片的展开长度。
+Python 包 3.2.0 可独立校验本地文件中的一片。例如核对与清单同路径的 WAD 首片，只读取该片的展开长度。
 
 ```python
 from pathlib import Path
@@ -189,7 +189,7 @@ with Manifest(url, expected_id=0x71598DE0893FA296, read_gap_bytes=518) as manife
 
 ### 同一 Bundle 的多段请求
 
-Python 开发版 `3.2.0.dev0` 可用 `read_max_ranges` 把同一 Bundle 中多个已知缺口交给支持多段的来源。沿用上例的云顶地图，保持 `read_gap_bytes=0`，只取两个 57 字节的分片。
+Python 包 3.2.0 可用 `read_max_ranges` 把同一 Bundle 中多个已知缺口交给支持多段的来源。沿用上例的云顶地图，保持 `read_gap_bytes=0`，只取两个 57 字节的分片。
 
 ```python
 from riotmanifest import Manifest

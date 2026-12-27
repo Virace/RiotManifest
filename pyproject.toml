@@ -1,6 +1,6 @@
 [project]
 name = "riotmanifest"
-version = "3.2.0.dev0"
+version = "3.2.0"
 description = "Read, verify, download and update Riot Manifest files using a native Rust index."
 authors = [
     { name = "Virace", email = "Virace@aliyun.com" }
